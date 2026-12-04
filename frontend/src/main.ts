@@ -1,37 +1,46 @@
 import './styles.css';
 
+import { mountAdminDashboard, type AdminDashboardController } from './admin';
 import {
   ApiError,
   createFolder,
   createShare,
   deleteItems,
   getDownloadUrl,
-  getPublicShare,
-  getPublicShareDownloadUrl,
   getSession,
   listDirectory,
   login,
   logout,
   renameItem,
   uploadFile,
-  type PublicFileShare,
-  type PublicFolderShare,
+  type AdminUserRecord,
+  type SessionUser,
 } from './api';
 import {
   CLOUD_UPLOAD_ICON,
-  FILE_ICON,
-  FOLDER_ICON,
   GITHUB_ICON,
   PARENT_ICON,
-  SHARE_FILE_ICON,
+  REFRESH_ICON,
+  VISIBILITY_ICON,
+  VISIBILITY_OFF_ICON,
+  getEntryIcon,
 } from './icons';
+import { mountShareView } from './share';
+import { setUploadBarOffset, showToast } from './toast';
 import {
+  animateRemoveScrim,
+  attachRipple,
+  copyToClipboard,
+  createFooter,
+  createIndeterminateProgress,
   formatExpiryTimestamp,
   formatFileSize,
+  formatModifiedDate,
   joinPath,
   normalizePath,
   parentPath,
   sortDriveItems,
+  triggerDownloadUrl,
   validateEntryName,
   type DriveItem,
 } from './utils';
@@ -41,17 +50,24 @@ interface UploadTask {
   dirPath: string;
 }
 
-interface DriveDomRefs {
+interface ShellDomRefs {
+  greeting: HTMLElement;
+  homeNavBtn: HTMLButtonElement;
+  adminNavBtn: HTMLButtonElement | null;
   main: HTMLElement;
+  portal: HTMLElement;
+  uploadInput: HTMLInputElement;
+}
+
+interface DriveDomRefs {
   fileCard: HTMLElement;
+  breadcrumbNav: HTMLElement;
+  refreshBtn: HTMLButtonElement;
   progressBar: HTMLElement;
   listRegion: HTMLElement;
   dropOverlay: HTMLElement;
-  portal: HTMLElement;
 }
 
-const ICP_URL = 'https://beian.miit.gov.cn/';
-const ICP_TEXT = '粤ICP备2025433394号-1';
 const GITHUB_URL = 'https://github.com/Hylfrd/drive';
 
 const rootEl = document.getElementById('app');
@@ -61,7 +77,8 @@ if (!rootEl) {
 const appRoot: HTMLElement = rootEl;
 
 let viewMode: 'booting' | 'login' | 'drive' | 'share' = 'booting';
-let currentUsername = '';
+let activeTab: 'files' | 'admin' = 'files';
+let currentUser: SessionUser | null = null;
 let currentPath = '/';
 let currentItems: DriveItem[] = [];
 let listLoading = false;
@@ -69,11 +86,9 @@ let listError: string | null = null;
 let listRequestSeq = 0;
 let listAbortController: AbortController | null = null;
 
+let shellDom: ShellDomRefs | null = null;
 let driveDom: DriveDomRefs | null = null;
-
-// Public share state
-let shareRequestSeq = 0;
-let shareAbortController: AbortController | null = null;
+let adminController: AdminDashboardController | null = null;
 
 // Context menu state
 let activeMenuCleanup: (() => void) | null = null;
@@ -92,91 +107,25 @@ let uploadBatchSucceeded = 0;
 let uploadBatchFailed = 0;
 let uploadLastError: string | null = null;
 
-// Snackbar state
-let snackbarEl: HTMLElement | null = null;
-let snackbarTextEl: HTMLElement | null = null;
-let snackbarPercentEl: HTMLElement | null = null;
-let snackbarTrackEl: HTMLElement | null = null;
-let snackbarFillEl: HTMLElement | null = null;
-let snackbarTimer: number | null = null;
-
-function createRipple(target: HTMLElement, event: PointerEvent): void {
-  if (event.button !== 0) {
-    return;
-  }
-  const rect = target.getBoundingClientRect();
-  const size = Math.max(rect.width, rect.height);
-  if (size <= 0) {
-    return;
-  }
-  const ripple = document.createElement('span');
-  ripple.className = 'md-ripple';
-  ripple.style.width = `${size}px`;
-  ripple.style.height = `${size}px`;
-  ripple.style.left = `${event.clientX - rect.left - size / 2}px`;
-  ripple.style.top = `${event.clientY - rect.top - size / 2}px`;
-  target.appendChild(ripple);
-  ripple.addEventListener(
-    'animationend',
-    () => {
-      ripple.remove();
-    },
-    { once: true },
-  );
-}
-
-function attachRipple(element: HTMLElement): void {
-  element.addEventListener('pointerdown', (event) => {
-    createRipple(element, event);
-  });
-}
-
-function createFooter(): HTMLElement {
-  const footer = document.createElement('footer');
-  footer.className = 'icp-footer';
-
-  const link = document.createElement('a');
-  link.className = 'icp-footer__link';
-  link.href = ICP_URL;
-  link.target = '_blank';
-  link.rel = 'noreferrer';
-  link.textContent = ICP_TEXT;
-
-  footer.appendChild(link);
-  return footer;
-}
-
-function createIndeterminateProgress(hidden: boolean): HTMLElement {
-  const progressBar = document.createElement('div');
-  progressBar.className = 'md-progress';
-  progressBar.hidden = hidden;
-  const progressInner = document.createElement('div');
-  progressInner.className = 'md-progress__bar';
-  progressBar.appendChild(progressInner);
-  return progressBar;
-}
-
-function triggerDownloadUrl(url: string, fileName: string): void {
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  link.rel = 'noreferrer';
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-}
+// Dedicated upload progress bar state (separate from animated action toasts)
+let uploadBarEl: HTMLElement | null = null;
+let uploadBarTextEl: HTMLElement | null = null;
+let uploadBarPercentEl: HTMLElement | null = null;
+let uploadBarFillEl: HTMLElement | null = null;
 
 function clearOverlays(): void {
   closeContextMenu();
   closeDialog();
-  hideSnackbar();
+  hideUploadBar();
   resetDragOverlay();
 }
 
 function renderBoot(): void {
   viewMode = 'booting';
+  shellDom = null;
   driveDom = null;
+  adminController?.destroy();
+  adminController = null;
   clearOverlays();
 
   const shell = document.createElement('div');
@@ -191,8 +140,9 @@ function renderBoot(): void {
 
 function renderLogin(initialError?: string): void {
   viewMode = 'login';
+  activeTab = 'files';
   document.title = 'Drive';
-  currentUsername = '';
+  currentUser = null;
   currentPath = '/';
   currentItems = [];
   listError = null;
@@ -201,6 +151,9 @@ function renderLogin(initialError?: string): void {
   listAbortController = null;
   uploadQueue.length = 0;
   isUploading = false;
+  adminController?.destroy();
+  adminController = null;
+  shellDom = null;
   driveDom = null;
   clearOverlays();
 
@@ -214,24 +167,62 @@ function renderLogin(initialError?: string): void {
   form.className = 'login-card';
   form.noValidate = true;
 
-  const field = document.createElement('div');
-  field.className = 'md-field';
+  // Username Outlined Field
+  const usernameField = document.createElement('div');
+  usernameField.className = 'md-field';
 
-  const input = document.createElement('input');
-  input.id = 'token-input';
-  input.className = 'md-field__input';
-  input.type = 'password';
-  input.placeholder = ' ';
-  input.autocomplete = 'off';
-  input.spellcheck = false;
-  input.setAttribute('aria-label', 'Token');
+  const usernameInput = document.createElement('input');
+  usernameInput.id = 'login-username';
+  usernameInput.className = 'md-field__input';
+  usernameInput.type = 'text';
+  usernameInput.placeholder = ' ';
+  usernameInput.autocomplete = 'username';
+  usernameInput.spellcheck = false;
+  usernameInput.setAttribute('aria-label', '账号');
 
-  const label = document.createElement('label');
-  label.className = 'md-field__label';
-  label.htmlFor = 'token-input';
-  label.textContent = 'Token';
+  const usernameLabel = document.createElement('label');
+  usernameLabel.className = 'md-field__label';
+  usernameLabel.htmlFor = 'login-username';
+  usernameLabel.textContent = '账号';
 
-  field.append(input, label);
+  usernameField.append(usernameInput, usernameLabel);
+
+  // Password Outlined Field with MD2 visibility toggle
+  const passwordField = document.createElement('div');
+  passwordField.className = 'md-field md-field--with-trailing';
+
+  const passwordInput = document.createElement('input');
+  passwordInput.id = 'login-password';
+  passwordInput.className = 'md-field__input';
+  passwordInput.type = 'password';
+  passwordInput.placeholder = ' ';
+  passwordInput.autocomplete = 'current-password';
+  passwordInput.spellcheck = false;
+  passwordInput.setAttribute('aria-label', '密码');
+
+  const passwordLabel = document.createElement('label');
+  passwordLabel.className = 'md-field__label';
+  passwordLabel.htmlFor = 'login-password';
+  passwordLabel.textContent = '密码';
+
+  const togglePwBtn = document.createElement('button');
+  togglePwBtn.type = 'button';
+  togglePwBtn.className = 'md-field__trailing-btn';
+  togglePwBtn.innerHTML = VISIBILITY_ICON;
+  togglePwBtn.setAttribute('aria-label', '显示密码');
+  togglePwBtn.setAttribute('aria-pressed', 'false');
+  togglePwBtn.tabIndex = -1;
+
+  togglePwBtn.addEventListener('click', () => {
+    const visible = passwordInput.type === 'text';
+    passwordInput.type = visible ? 'password' : 'text';
+    togglePwBtn.innerHTML = visible ? VISIBILITY_ICON : VISIBILITY_OFF_ICON;
+    togglePwBtn.setAttribute('aria-label', visible ? '显示密码' : '隐藏密码');
+    togglePwBtn.setAttribute('aria-pressed', visible ? 'false' : 'true');
+    passwordInput.focus();
+  });
+
+  passwordField.append(passwordInput, passwordLabel, togglePwBtn);
 
   const submitBtn = document.createElement('button');
   submitBtn.type = 'submit';
@@ -244,13 +235,19 @@ function renderLogin(initialError?: string): void {
   errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
 
-  const setError = (message: string | null) => {
+  const setError = (message: string | null, fieldTarget?: 'username' | 'password' | 'both') => {
+    usernameField.classList.toggle(
+      'md-field--error',
+      Boolean(message && (fieldTarget === 'username' || fieldTarget === 'both')),
+    );
+    passwordField.classList.toggle(
+      'md-field--error',
+      Boolean(message && (fieldTarget === 'password' || fieldTarget === 'both')),
+    );
     if (message) {
-      field.classList.add('md-field--error');
       errorEl.textContent = message;
       errorEl.hidden = false;
     } else {
-      field.classList.remove('md-field--error');
       errorEl.textContent = '';
       errorEl.hidden = true;
     }
@@ -260,11 +257,13 @@ function renderLogin(initialError?: string): void {
     setError(initialError);
   }
 
-  input.addEventListener('input', () => {
+  const clearErrorOnInput = () => {
     if (!errorEl.hidden) {
       setError(null);
     }
-  });
+  };
+  usernameInput.addEventListener('input', clearErrorOnInput);
+  passwordInput.addEventListener('input', clearErrorOnInput);
 
   let submitting = false;
   form.addEventListener('submit', async (event) => {
@@ -273,26 +272,37 @@ function renderLogin(initialError?: string): void {
       return;
     }
 
-    const token = input.value.trim();
-    if (!token) {
-      setError('请输入 Token');
-      input.focus();
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+
+    if (!username) {
+      setError('请输入账号', 'username');
+      usernameInput.focus();
+      return;
+    }
+
+    const isOpenListShortcut = username.toLowerCase() === 'openlist';
+    if (!isOpenListShortcut && !password) {
+      setError('请输入密码', 'password');
+      passwordInput.focus();
       return;
     }
 
     submitting = true;
     setError(null);
-    input.disabled = true;
+    usernameInput.disabled = true;
+    passwordInput.disabled = true;
+    togglePwBtn.disabled = true;
     submitBtn.disabled = true;
-    submitBtn.textContent = '验证中...';
+    submitBtn.textContent = '登录中...';
 
     try {
-      const result = await login(token);
+      const result = await login(username, password);
       if ('redirect' in result) {
         window.location.assign(result.redirect);
         return;
       }
-      enterDrive(result.username);
+      enterAuthenticatedShell(result, true);
     } catch (error) {
       const message =
         error instanceof ApiError
@@ -301,36 +311,51 @@ function renderLogin(initialError?: string): void {
             ? error.message
             : '网络异常，请稍后重试';
       submitting = false;
-      input.disabled = false;
+      usernameInput.disabled = false;
+      passwordInput.disabled = false;
+      togglePwBtn.disabled = false;
       submitBtn.disabled = false;
       submitBtn.textContent = '登录';
-      setError(message);
-      input.focus();
-      input.select();
+      setError(message, 'both');
+      passwordInput.focus();
+      passwordInput.select();
     }
   });
 
-  form.append(field, submitBtn, errorEl);
+  form.append(usernameField, passwordField, submitBtn, errorEl);
   stage.appendChild(form);
   shell.append(stage, createFooter());
   appRoot.replaceChildren(shell);
 
-  input.focus();
+  usernameInput.focus();
 }
 
-function enterDrive(username: string): void {
+function updateTopBarNavState(): void {
+  if (!shellDom) {
+    return;
+  }
+  shellDom.homeNavBtn.classList.toggle('top-bar__nav-btn--active', activeTab === 'files');
+  if (shellDom.adminNavBtn) {
+    shellDom.adminNavBtn.classList.toggle('top-bar__nav-btn--active', activeTab === 'admin');
+  }
+}
+
+function enterAuthenticatedShell(user: SessionUser, fromLogin: boolean): void {
   viewMode = 'drive';
+  activeTab = 'files';
   document.title = 'Drive';
-  currentUsername = username;
+  currentUser = user;
   currentPath = '/';
   currentItems = [];
   listError = null;
+  adminController?.destroy();
+  adminController = null;
   clearOverlays();
 
   const shell = document.createElement('div');
   shell.className = 'app-shell';
 
-  // Top App Bar Banner (MD2 Elevation-4 + slide-down entrance)
+  // Top App Bar Banner (MD2 Elevation-4 + signature 320ms slide-down entrance)
   const header = document.createElement('header');
   header.className = 'top-bar';
 
@@ -339,19 +364,38 @@ function enterDrive(username: string): void {
 
   const greeting = document.createElement('span');
   greeting.className = 'top-bar__greeting';
-  greeting.textContent = `欢迎您，${currentUsername}`;
+  greeting.textContent = `欢迎您，${user.displayName}`;
 
-  const homeBtn = document.createElement('button');
-  homeBtn.type = 'button';
-  homeBtn.className = 'md-btn md-btn--text md-btn--text-primary';
-  homeBtn.textContent = '首页';
-  attachRipple(homeBtn);
-  homeBtn.addEventListener('click', () => {
+  const homeNavBtn = document.createElement('button');
+  homeNavBtn.type = 'button';
+  homeNavBtn.className = 'md-btn md-btn--text top-bar__nav-btn top-bar__nav-btn--active';
+  homeNavBtn.textContent = '首页';
+  attachRipple(homeNavBtn);
+  homeNavBtn.addEventListener('click', () => {
     closeContextMenu();
-    void loadDirectory('/', true);
+    if (activeTab !== 'files') {
+      switchToFilesTab('/', true);
+    } else {
+      void loadDirectory('/', true);
+    }
   });
 
-  leftGroup.append(greeting, homeBtn);
+  leftGroup.append(greeting, homeNavBtn);
+
+  let adminNavBtn: HTMLButtonElement | null = null;
+  if (user.role === 'admin') {
+    adminNavBtn = document.createElement('button');
+    adminNavBtn.type = 'button';
+    adminNavBtn.className = 'md-btn md-btn--text top-bar__nav-btn';
+    adminNavBtn.textContent = '管理';
+    attachRipple(adminNavBtn);
+    adminNavBtn.addEventListener('click', () => {
+      if (activeTab !== 'admin') {
+        switchToAdminTab();
+      }
+    });
+    leftGroup.appendChild(adminNavBtn);
+  }
 
   const rightGroup = document.createElement('div');
   rightGroup.className = 'top-bar__right';
@@ -375,20 +419,111 @@ function enterDrive(username: string): void {
     logoutBtn.disabled = true;
     await logout();
     renderLogin();
+    showToast('已退出登录', 'info');
   });
 
   rightGroup.append(githubLink, logoutBtn);
   header.append(leftGroup, rightGroup);
 
-  // Main file workspace
   const main = document.createElement('main');
   main.className = 'drive-main';
+
+  const portal = document.createElement('div');
+
+  const uploadInput = document.createElement('input');
+  uploadInput.type = 'file';
+  uploadInput.multiple = true;
+  uploadInput.hidden = true;
+  uploadInput.addEventListener('change', () => {
+    const files = uploadInput.files ? Array.from(uploadInput.files) : [];
+    uploadInput.value = '';
+    if (files.length === 0) {
+      return;
+    }
+    if (!currentUser?.permissions.upload) {
+      showToast('当前账号没有上传权限', 'warning');
+      return;
+    }
+    enqueueUploads(files);
+  });
+
+  shell.append(header, main, createFooter(), portal, uploadInput);
+  appRoot.replaceChildren(shell);
+
+  shellDom = {
+    greeting,
+    homeNavBtn,
+    adminNavBtn,
+    main,
+    portal,
+    uploadInput,
+  };
+
+  if (fromLogin) {
+    showToast(`欢迎回来，${user.displayName}`, 'success');
+  }
+
+  switchToFilesTab('/', false);
+}
+
+function handleSelfUpdated(updated: AdminUserRecord): void {
+  if (!currentUser || !shellDom) {
+    return;
+  }
+  currentUser = {
+    username: updated.username,
+    displayName: updated.displayName,
+    role: updated.role,
+    permissions: { ...updated.permissions },
+  };
+  shellDom.greeting.textContent = `欢迎您，${currentUser.displayName}`;
+  if (currentUser.role !== 'admin' && shellDom.adminNavBtn) {
+    shellDom.adminNavBtn.remove();
+    shellDom.adminNavBtn = null;
+    if (activeTab === 'admin') {
+      switchToFilesTab('/', true);
+    }
+  }
+}
+
+function switchToFilesTab(targetPath: string, refresh: boolean): void {
+  if (!shellDom) {
+    return;
+  }
+  adminController?.destroy();
+  adminController = null;
+  closeContextMenu();
+  closeDialog();
+  activeTab = 'files';
+  updateTopBarNavState();
 
   const fileCard = document.createElement('section');
   fileCard.className = 'file-card';
   fileCard.setAttribute('aria-label', '文件列表');
 
   const progressBar = createIndeterminateProgress(true);
+
+  // Subtle 40px top breadcrumb + refresh strip inside file card
+  const driveBar = document.createElement('div');
+  driveBar.className = 'drive-bar';
+
+  const breadcrumbNav = document.createElement('nav');
+  breadcrumbNav.className = 'breadcrumbs';
+  breadcrumbNav.setAttribute('aria-label', '当前路径');
+
+  const refreshBtn = document.createElement('button');
+  refreshBtn.type = 'button';
+  refreshBtn.className = 'md-icon-btn md-icon-btn--sm';
+  refreshBtn.innerHTML = REFRESH_ICON;
+  refreshBtn.setAttribute('aria-label', '刷新');
+  refreshBtn.title = '刷新';
+  attachRipple(refreshBtn);
+  refreshBtn.addEventListener('click', () => {
+    closeContextMenu();
+    void loadDirectory(currentPath, true);
+  });
+
+  driveBar.append(breadcrumbNav, refreshBtn);
 
   const listRegion = document.createElement('div');
   listRegion.className = 'file-card__content';
@@ -402,12 +537,13 @@ function enterDrive(username: string): void {
   dropText.textContent = '松开以上传文件';
   dropOverlay.appendChild(dropText);
 
-  fileCard.append(progressBar, listRegion, dropOverlay);
-  main.appendChild(fileCard);
+  fileCard.append(progressBar, driveBar, listRegion, dropOverlay);
 
-  const portal = document.createElement('div');
-
-  main.addEventListener('contextmenu', (event) => {
+  shellDom.main.replaceChildren(fileCard);
+  shellDom.main.oncontextmenu = (event) => {
+    if (activeTab !== 'files') {
+      return;
+    }
     event.preventDefault();
     const targetRow = (event.target as HTMLElement | null)?.closest<HTMLElement>(
       '.file-row[data-item-name]',
@@ -415,31 +551,106 @@ function enterDrive(username: string): void {
     const itemName = targetRow?.dataset.itemName ?? null;
     const item = itemName ? (currentItems.find((entry) => entry.name === itemName) ?? null) : null;
     openContextMenu(event.clientX, event.clientY, item);
-  });
-
-  shell.append(header, main, createFooter(), portal);
-  appRoot.replaceChildren(shell);
+  };
 
   driveDom = {
-    main,
     fileCard,
+    breadcrumbNav,
+    refreshBtn,
     progressBar,
     listRegion,
     dropOverlay,
-    portal,
   };
 
-  void loadDirectory('/', false);
+  renderBreadcrumbs();
+  void loadDirectory(targetPath, refresh);
+}
+
+function switchToAdminTab(): void {
+  if (!shellDom || currentUser?.role !== 'admin') {
+    return;
+  }
+  closeContextMenu();
+  closeDialog();
+  resetDragOverlay();
+  listAbortController?.abort();
+  listAbortController = null;
+  listLoading = false;
+  driveDom = null;
+  shellDom.main.oncontextmenu = null;
+  activeTab = 'admin';
+  updateTopBarNavState();
+
+  adminController?.destroy();
+  adminController = mountAdminDashboard({
+    container: shellDom.main,
+    portal: shellDom.portal,
+    getCurrentUser: () => currentUser,
+    onUnauthorized: handleUnauthorized,
+    onSelfUpdated: handleSelfUpdated,
+  });
 }
 
 function handleUnauthorized(): void {
   if (viewMode === 'drive') {
-    renderLogin('登录状态已失效，请重新输入 Token');
+    renderLogin('登录状态已失效，请重新登录');
+    showToast('登录状态已失效，请重新登录', 'warning');
   }
 }
 
+function renderBreadcrumbs(): void {
+  if (!driveDom) {
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  const normalized = normalizePath(currentPath);
+  const segments = normalized === '/' ? [] : normalized.slice(1).split('/');
+
+  const appendCrumb = (label: string, targetPath: string, isCurrent: boolean) => {
+    if (isCurrent) {
+      const currentEl = document.createElement('span');
+      currentEl.className = 'breadcrumbs__current';
+      currentEl.textContent = label;
+      currentEl.title = label;
+      fragment.appendChild(currentEl);
+      return;
+    }
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'breadcrumbs__item';
+    btn.textContent = label;
+    btn.title = label;
+    btn.addEventListener('click', () => {
+      closeContextMenu();
+      void loadDirectory(targetPath, false);
+    });
+    fragment.appendChild(btn);
+  };
+
+  appendCrumb('首页', '/', segments.length === 0);
+
+  let runningPath = '';
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    runningPath = `${runningPath}/${seg}`;
+
+    const sep = document.createElement('span');
+    sep.className = 'breadcrumbs__sep';
+    sep.setAttribute('aria-hidden', 'true');
+    sep.textContent = '/';
+    fragment.appendChild(sep);
+
+    appendCrumb(seg, runningPath, i === segments.length - 1);
+  }
+
+  driveDom.breadcrumbNav.replaceChildren(fragment);
+  driveDom.breadcrumbNav.scrollLeft = driveDom.breadcrumbNav.scrollWidth;
+}
+
 async function loadDirectory(path: string, refresh: boolean): Promise<void> {
-  if (viewMode !== 'drive') {
+  if (viewMode !== 'drive' || activeTab !== 'files') {
     return;
   }
 
@@ -455,7 +666,7 @@ async function loadDirectory(path: string, refresh: boolean): Promise<void> {
 
   try {
     const response = await listDirectory(targetPath, refresh, controller.signal);
-    if (seq !== listRequestSeq || viewMode !== 'drive') {
+    if (seq !== listRequestSeq || viewMode !== 'drive' || activeTab !== 'files') {
       return;
     }
     currentPath = normalizePath(response.path || targetPath);
@@ -463,9 +674,15 @@ async function loadDirectory(path: string, refresh: boolean): Promise<void> {
     listLoading = false;
     listError = null;
     updateLoadingBar();
+    renderBreadcrumbs();
     renderFileList();
   } catch (error) {
-    if (controller.signal.aborted || seq !== listRequestSeq || viewMode !== 'drive') {
+    if (
+      controller.signal.aborted ||
+      seq !== listRequestSeq ||
+      viewMode !== 'drive' ||
+      activeTab !== 'files'
+    ) {
       return;
     }
     listLoading = false;
@@ -483,6 +700,7 @@ async function loadDirectory(path: string, refresh: boolean): Promise<void> {
           ? error.message
           : '加载目录失败，请稍后重试';
     renderFileList();
+    showToast(listError, 'error');
   }
 }
 
@@ -491,10 +709,16 @@ function updateLoadingBar(): void {
     return;
   }
   driveDom.progressBar.hidden = !listLoading;
+  driveDom.refreshBtn.classList.toggle('is-spinning', listLoading);
 }
 
 function triggerFileDownload(fullPath: string, fileName: string): void {
+  if (!currentUser?.permissions.download) {
+    showToast('当前账号没有下载权限', 'warning');
+    return;
+  }
   triggerDownloadUrl(getDownloadUrl(fullPath), fileName);
+  showToast(`开始下载 ${fileName}`, 'info', 2500);
 }
 
 function updateSelectedRowHighlight(): void {
@@ -553,12 +777,7 @@ function renderFileList(): void {
     nameEl.className = 'file-row__name';
     nameEl.textContent = '..';
 
-    const pathHint = document.createElement('span');
-    pathHint.className = 'file-row__meta';
-    pathHint.textContent = currentPath;
-    pathHint.title = currentPath;
-
-    parentRow.append(nameEl, pathHint);
+    parentRow.appendChild(nameEl);
     attachRipple(parentRow);
 
     const navigateUp = () => {
@@ -585,21 +804,26 @@ function renderFileList(): void {
     row.tabIndex = 0;
     row.setAttribute('role', 'button');
     row.dataset.itemName = item.name;
-    row.innerHTML = item.isDir ? FOLDER_ICON : FILE_ICON;
+    row.innerHTML = getEntryIcon(item.name, item.isDir);
 
     const nameEl = document.createElement('span');
     nameEl.className = 'file-row__name';
     nameEl.textContent = item.name;
     nameEl.title = item.name;
-
     row.appendChild(nameEl);
 
-    if (!item.isDir) {
-      const sizeEl = document.createElement('span');
-      sizeEl.className = 'file-row__meta';
-      sizeEl.textContent = formatFileSize(item.size);
-      row.appendChild(sizeEl);
+    const formattedDate = formatModifiedDate(item.modified);
+    if (formattedDate) {
+      const dateEl = document.createElement('span');
+      dateEl.className = 'file-row__date';
+      dateEl.textContent = formattedDate;
+      row.appendChild(dateEl);
     }
+
+    const sizeEl = document.createElement('span');
+    sizeEl.className = 'file-row__size';
+    sizeEl.textContent = item.isDir ? '' : formatFileSize(item.size);
+    row.appendChild(sizeEl);
 
     attachRipple(row);
 
@@ -655,7 +879,7 @@ function closeContextMenu(): void {
 }
 
 function openContextMenu(clientX: number, clientY: number, targetItem: DriveItem | null): void {
-  if (!driveDom) {
+  if (!shellDom || !driveDom || !currentUser) {
     return;
   }
 
@@ -663,6 +887,7 @@ function openContextMenu(clientX: number, clientY: number, targetItem: DriveItem
   selectedItemName = targetItem ? targetItem.name : null;
   updateSelectedRowHighlight();
 
+  const perms = currentUser.permissions;
   const backdrop = document.createElement('div');
   backdrop.className = 'md-menu-backdrop';
 
@@ -670,57 +895,81 @@ function openContextMenu(clientX: number, clientY: number, targetItem: DriveItem
   menu.className = 'md-menu';
   menu.setAttribute('role', 'menu');
 
+  // 1. 创建文件夹
   const mkdirBtn = document.createElement('button');
   mkdirBtn.type = 'button';
   mkdirBtn.className = 'md-menu__item';
   mkdirBtn.setAttribute('role', 'menuitem');
   mkdirBtn.textContent = '创建文件夹';
-  mkdirBtn.addEventListener('click', () => {
-    closeContextMenu();
-    openMkdirDialog();
-  });
+  mkdirBtn.disabled = !perms.mkdir;
+  if (perms.mkdir) {
+    mkdirBtn.addEventListener('click', () => {
+      closeContextMenu();
+      openMkdirDialog();
+    });
+  }
 
+  // 2. 上传文件
+  const uploadBtn = document.createElement('button');
+  uploadBtn.type = 'button';
+  uploadBtn.className = 'md-menu__item';
+  uploadBtn.setAttribute('role', 'menuitem');
+  uploadBtn.textContent = '上传文件';
+  uploadBtn.disabled = !perms.upload;
+  if (perms.upload) {
+    uploadBtn.addEventListener('click', () => {
+      closeContextMenu();
+      shellDom?.uploadInput.click();
+    });
+  }
+
+  // 3. 重命名
+  const canRename = targetItem !== null && perms.rename;
   const renameBtn = document.createElement('button');
   renameBtn.type = 'button';
   renameBtn.className = 'md-menu__item';
   renameBtn.setAttribute('role', 'menuitem');
   renameBtn.textContent = '重命名';
-  renameBtn.disabled = targetItem === null;
-  if (targetItem) {
+  renameBtn.disabled = !canRename;
+  if (canRename && targetItem) {
     renameBtn.addEventListener('click', () => {
       closeContextMenu();
       openRenameDialog(targetItem);
     });
   }
 
+  // 4. 分享
+  const canShare = targetItem !== null && perms.share;
   const shareBtn = document.createElement('button');
   shareBtn.type = 'button';
   shareBtn.className = 'md-menu__item';
   shareBtn.setAttribute('role', 'menuitem');
   shareBtn.textContent = '分享';
-  shareBtn.disabled = targetItem === null;
-  if (targetItem) {
+  shareBtn.disabled = !canShare;
+  if (canShare && targetItem) {
     shareBtn.addEventListener('click', () => {
       closeContextMenu();
       openShareDialog(targetItem);
     });
   }
 
+  // 5. 删除
+  const canDelete = targetItem !== null && perms.delete;
   const deleteBtn = document.createElement('button');
   deleteBtn.type = 'button';
-  deleteBtn.className = targetItem ? 'md-menu__item md-menu__item--danger' : 'md-menu__item';
+  deleteBtn.className = canDelete ? 'md-menu__item md-menu__item--danger' : 'md-menu__item';
   deleteBtn.setAttribute('role', 'menuitem');
   deleteBtn.textContent = '删除';
-  deleteBtn.disabled = targetItem === null;
-  if (targetItem) {
+  deleteBtn.disabled = !canDelete;
+  if (canDelete && targetItem) {
     deleteBtn.addEventListener('click', () => {
       closeContextMenu();
       openDeleteDialog(targetItem);
     });
   }
 
-  menu.append(mkdirBtn, renameBtn, shareBtn, deleteBtn);
-  driveDom.portal.append(backdrop, menu);
+  menu.append(mkdirBtn, uploadBtn, renameBtn, shareBtn, deleteBtn);
+  shellDom.portal.append(backdrop, menu);
 
   // Clamp position within viewport bounds
   const margin = 8;
@@ -744,7 +993,7 @@ function openContextMenu(clientX: number, clientY: number, targetItem: DriveItem
       event.clientY,
     ) as HTMLElement | null;
     closeContextMenu();
-    if (driveDom && underlying && driveDom.main.contains(underlying)) {
+    if (shellDom && activeTab === 'files' && underlying && shellDom.main.contains(underlying)) {
       const targetRow = underlying.closest<HTMLElement>('.file-row[data-item-name]');
       const itemName = targetRow?.dataset.itemName ?? null;
       const nextItem = itemName
@@ -790,7 +1039,7 @@ function closeDialog(): void {
 }
 
 function openMkdirDialog(): void {
-  if (!driveDom) {
+  if (!shellDom) {
     return;
   }
   closeDialog();
@@ -854,18 +1103,12 @@ function openMkdirDialog(): void {
   actions.append(cancelBtn, confirmBtn);
   dialog.append(title, field, errorEl, actions);
   scrim.appendChild(dialog);
-  driveDom.portal.appendChild(scrim);
+  shellDom.portal.appendChild(scrim);
 
   const setError = (message: string | null) => {
-    if (message) {
-      field.classList.add('md-field--error');
-      errorEl.textContent = message;
-      errorEl.hidden = false;
-    } else {
-      field.classList.remove('md-field--error');
-      errorEl.textContent = '';
-      errorEl.hidden = true;
-    }
+    field.classList.toggle('md-field--error', Boolean(message));
+    errorEl.textContent = message ?? '';
+    errorEl.hidden = !message;
   };
 
   input.addEventListener('input', () => {
@@ -918,6 +1161,7 @@ function openMkdirDialog(): void {
     try {
       await createFolder(targetDir, folderName);
       closeDialog();
+      showToast(`已创建文件夹 ${folderName}`, 'success');
       void loadDirectory(currentPath, true);
     } catch (error) {
       submitting = false;
@@ -943,14 +1187,14 @@ function openMkdirDialog(): void {
 
   activeDialogCleanup = () => {
     window.removeEventListener('keydown', onKeyDown);
-    scrim.remove();
+    animateRemoveScrim(scrim);
   };
 
   input.focus();
 }
 
 function openRenameDialog(item: DriveItem): void {
-  if (!driveDom) {
+  if (!shellDom) {
     return;
   }
   closeDialog();
@@ -1015,18 +1259,12 @@ function openRenameDialog(item: DriveItem): void {
   actions.append(cancelBtn, confirmBtn);
   dialog.append(title, field, errorEl, actions);
   scrim.appendChild(dialog);
-  driveDom.portal.appendChild(scrim);
+  shellDom.portal.appendChild(scrim);
 
   const setError = (message: string | null) => {
-    if (message) {
-      field.classList.add('md-field--error');
-      errorEl.textContent = message;
-      errorEl.hidden = false;
-    } else {
-      field.classList.remove('md-field--error');
-      errorEl.textContent = '';
-      errorEl.hidden = true;
-    }
+    field.classList.toggle('md-field--error', Boolean(message));
+    errorEl.textContent = message ?? '';
+    errorEl.hidden = !message;
   };
 
   input.addEventListener('input', () => {
@@ -1084,8 +1322,8 @@ function openRenameDialog(item: DriveItem): void {
     try {
       await renameItem(targetDir, item.name, newName);
       closeDialog();
+      showToast('已重命名', 'success');
       void loadDirectory(currentPath, true);
-      showSnackbarMessage('已重命名', false, 2500);
     } catch (error) {
       submitting = false;
       if (error instanceof ApiError && error.status === 401) {
@@ -1110,7 +1348,7 @@ function openRenameDialog(item: DriveItem): void {
 
   activeDialogCleanup = () => {
     window.removeEventListener('keydown', onKeyDown);
-    scrim.remove();
+    animateRemoveScrim(scrim);
   };
 
   input.focus();
@@ -1126,27 +1364,8 @@ function openRenameDialog(item: DriveItem): void {
   }
 }
 
-async function copyShareUrl(url: string, fallbackInput: HTMLInputElement): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(url);
-      return true;
-    } catch {
-      // Fall back to input selection + execCommand.
-    }
-  }
-  try {
-    fallbackInput.focus();
-    fallbackInput.select();
-    fallbackInput.setSelectionRange(0, url.length);
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  }
-}
-
 function openShareDialog(item: DriveItem): void {
-  if (!driveDom) {
+  if (!shellDom) {
     return;
   }
   closeDialog();
@@ -1189,7 +1408,7 @@ function openShareDialog(item: DriveItem): void {
   actions.appendChild(closeBtn);
   dialog.append(title, content, actions);
   scrim.appendChild(dialog);
-  driveDom.portal.appendChild(scrim);
+  shellDom.portal.appendChild(scrim);
 
   const tryClose = () => {
     if (!creating) {
@@ -1218,7 +1437,7 @@ function openShareDialog(item: DriveItem): void {
       copyResetTimer = null;
     }
     window.removeEventListener('keydown', onKeyDown);
-    scrim.remove();
+    animateRemoveScrim(scrim);
   };
 
   void (async () => {
@@ -1277,7 +1496,7 @@ function openShareDialog(item: DriveItem): void {
       attachRipple(copyBtn);
 
       copyBtn.addEventListener('click', async () => {
-        const copied = await copyShareUrl(share.url, urlInput);
+        const copied = await copyToClipboard(share.url, urlInput);
         if (closed) {
           return;
         }
@@ -1285,6 +1504,7 @@ function openShareDialog(item: DriveItem): void {
           copyBtn.textContent = '已复制';
           statusEl.textContent = '已复制到剪贴板';
           statusEl.hidden = false;
+          showToast('已复制分享链接', 'success', 2400);
           if (copyResetTimer !== null) {
             window.clearTimeout(copyResetTimer);
           }
@@ -1311,11 +1531,16 @@ function openShareDialog(item: DriveItem): void {
             if (!closed) {
               statusEl.textContent = '已自动复制到剪贴板';
               statusEl.hidden = false;
+              showToast('已创建并复制分享链接', 'success');
             }
           })
           .catch(() => {
-            // Best-effort auto-copy; user can use the copy button.
+            if (!closed) {
+              showToast('已创建分享链接', 'success');
+            }
           });
+      } else {
+        showToast('已创建分享链接', 'success');
       }
     } catch (error) {
       if (closed) {
@@ -1329,16 +1554,19 @@ function openShareDialog(item: DriveItem): void {
         return;
       }
 
-      const errorEl = document.createElement('p');
-      errorEl.className = 'md-dialog__error';
-      errorEl.setAttribute('role', 'alert');
-      errorEl.textContent =
+      const message =
         error instanceof ApiError
           ? error.message
           : error instanceof Error && error.message
             ? error.message
             : '创建分享链接失败';
+
+      const errorEl = document.createElement('p');
+      errorEl.className = 'md-dialog__error';
+      errorEl.setAttribute('role', 'alert');
+      errorEl.textContent = message;
       content.replaceChildren(errorEl);
+      showToast(message, 'error');
 
       closeBtn.disabled = false;
       closeBtn.focus();
@@ -1347,7 +1575,7 @@ function openShareDialog(item: DriveItem): void {
 }
 
 function openDeleteDialog(item: DriveItem): void {
-  if (!driveDom) {
+  if (!shellDom) {
     return;
   }
   closeDialog();
@@ -1396,7 +1624,7 @@ function openDeleteDialog(item: DriveItem): void {
   actions.append(cancelBtn, confirmBtn);
   dialog.append(title, body, errorEl, actions);
   scrim.appendChild(dialog);
-  driveDom.portal.appendChild(scrim);
+  shellDom.portal.appendChild(scrim);
 
   const tryClose = () => {
     if (!submitting) {
@@ -1432,6 +1660,7 @@ function openDeleteDialog(item: DriveItem): void {
     try {
       await deleteItems(targetDir, [item.name]);
       closeDialog();
+      showToast(`已删除 ${item.name}`, 'success');
       void loadDirectory(currentPath, true);
     } catch (error) {
       submitting = false;
@@ -1455,64 +1684,64 @@ function openDeleteDialog(item: DriveItem): void {
 
   activeDialogCleanup = () => {
     window.removeEventListener('keydown', onKeyDown);
-    scrim.remove();
+    animateRemoveScrim(scrim);
   };
 
   confirmBtn.focus();
 }
 
-function ensureSnackbar(): void {
-  if (snackbarEl || !driveDom) {
+/* ==========================================================================
+   Dedicated Upload Progress Bar (Separate from Animated Toasts)
+   ========================================================================== */
+
+function ensureUploadBar(): void {
+  if (uploadBarEl || !shellDom) {
     return;
   }
 
   const bar = document.createElement('div');
-  bar.className = 'md-snackbar';
+  bar.className = 'md-upload-bar';
   bar.setAttribute('role', 'status');
   bar.setAttribute('aria-live', 'polite');
 
   const row = document.createElement('div');
-  row.className = 'md-snackbar__row';
+  row.className = 'md-upload-bar__row';
 
   const text = document.createElement('span');
-  text.className = 'md-snackbar__text';
+  text.className = 'md-upload-bar__text';
 
   const percent = document.createElement('span');
-  percent.className = 'md-snackbar__percent';
+  percent.className = 'md-upload-bar__percent';
 
   row.append(text, percent);
 
   const track = document.createElement('div');
-  track.className = 'md-snackbar__track';
+  track.className = 'md-upload-bar__track';
 
   const fill = document.createElement('div');
-  fill.className = 'md-snackbar__fill';
+  fill.className = 'md-upload-bar__fill';
   fill.style.width = '0%';
 
   track.appendChild(fill);
   bar.append(row, track);
-  driveDom.portal.appendChild(bar);
+  shellDom.portal.appendChild(bar);
 
-  snackbarEl = bar;
-  snackbarTextEl = text;
-  snackbarPercentEl = percent;
-  snackbarTrackEl = track;
-  snackbarFillEl = fill;
+  uploadBarEl = bar;
+  uploadBarTextEl = text;
+  uploadBarPercentEl = percent;
+  uploadBarFillEl = fill;
+  setUploadBarOffset(true);
 }
 
-function hideSnackbar(): void {
-  if (snackbarTimer !== null) {
-    window.clearTimeout(snackbarTimer);
-    snackbarTimer = null;
+function hideUploadBar(): void {
+  if (uploadBarEl) {
+    uploadBarEl.remove();
+    uploadBarEl = null;
+    uploadBarTextEl = null;
+    uploadBarPercentEl = null;
+    uploadBarFillEl = null;
   }
-  if (snackbarEl) {
-    snackbarEl.remove();
-    snackbarEl = null;
-    snackbarTextEl = null;
-    snackbarPercentEl = null;
-    snackbarTrackEl = null;
-    snackbarFillEl = null;
-  }
+  setUploadBarOffset(false);
 }
 
 function showUploadProgress(
@@ -1524,47 +1753,16 @@ function showUploadProgress(
   if (viewMode !== 'drive') {
     return;
   }
-  if (snackbarTimer !== null) {
-    window.clearTimeout(snackbarTimer);
-    snackbarTimer = null;
-  }
-  ensureSnackbar();
-  if (!snackbarEl || !snackbarTextEl || !snackbarPercentEl || !snackbarTrackEl || !snackbarFillEl) {
+  ensureUploadBar();
+  if (!uploadBarTextEl || !uploadBarPercentEl || !uploadBarFillEl) {
     return;
   }
 
   const clamped = Math.max(0, Math.min(100, Math.round(percent)));
-  snackbarEl.classList.remove('md-snackbar--error');
-  snackbarTextEl.textContent =
+  uploadBarTextEl.textContent =
     total > 1 ? `正在上传 (${currentIndex}/${total}) ${fileName}` : `正在上传 ${fileName}`;
-  snackbarPercentEl.textContent = `${clamped}%`;
-  snackbarPercentEl.hidden = false;
-  snackbarTrackEl.hidden = false;
-  snackbarFillEl.style.width = `${clamped}%`;
-}
-
-function showSnackbarMessage(message: string, isError: boolean, durationMs = 3500): void {
-  if (viewMode !== 'drive') {
-    return;
-  }
-  if (snackbarTimer !== null) {
-    window.clearTimeout(snackbarTimer);
-    snackbarTimer = null;
-  }
-  ensureSnackbar();
-  if (!snackbarEl || !snackbarTextEl || !snackbarPercentEl || !snackbarTrackEl) {
-    return;
-  }
-
-  snackbarEl.classList.toggle('md-snackbar--error', isError);
-  snackbarTextEl.textContent = message;
-  snackbarPercentEl.textContent = '';
-  snackbarPercentEl.hidden = true;
-  snackbarTrackEl.hidden = true;
-
-  snackbarTimer = window.setTimeout(() => {
-    hideSnackbar();
-  }, durationMs);
+  uploadBarPercentEl.textContent = `${clamped}%`;
+  uploadBarFillEl.style.width = `${clamped}%`;
 }
 
 function extractDroppedFiles(dataTransfer: DataTransfer): {
@@ -1641,6 +1839,7 @@ async function processUploadQueue(): Promise<void> {
       if (error instanceof ApiError && error.status === 401) {
         uploadQueue.length = 0;
         isUploading = false;
+        hideUploadBar();
         handleUnauthorized();
         return;
       }
@@ -1657,25 +1856,26 @@ async function processUploadQueue(): Promise<void> {
   }
 
   isUploading = false;
+  hideUploadBar();
 
   if (viewMode !== 'drive') {
     return;
   }
 
-  if (uploadBatchSucceeded > 0) {
+  if (uploadBatchSucceeded > 0 && activeTab === 'files') {
     void loadDirectory(currentPath, true);
   }
 
   if (uploadBatchFailed === 0 && uploadBatchSucceeded > 0) {
     const label = uploadBatchSucceeded === 1 ? '上传完成' : `已上传 ${uploadBatchSucceeded} 个文件`;
-    showSnackbarMessage(label, false, 3000);
+    showToast(label, 'success');
   } else if (uploadBatchFailed > 0) {
     const prefix =
       uploadBatchSucceeded > 0
         ? `已上传 ${uploadBatchSucceeded} 个，${uploadBatchFailed} 个失败`
         : '上传失败';
     const detail = uploadLastError ? `：${uploadLastError}` : '';
-    showSnackbarMessage(`${prefix}${detail}`, true, 5000);
+    showToast(`${prefix}${detail}`, 'error', 5000);
   }
 }
 
@@ -1696,18 +1896,38 @@ function resetDragOverlay(): void {
   setDragOverlayVisible(false);
 }
 
-function bindGlobalDragAndDrop(): void {
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+function bindGlobalInteractions(): void {
   window.addEventListener('dragenter', (event) => {
-    if (viewMode !== 'drive' || activeDialogCleanup !== null || !isFileDrag(event)) {
+    if (
+      viewMode !== 'drive' ||
+      activeTab !== 'files' ||
+      activeDialogCleanup !== null ||
+      !isFileDrag(event)
+    ) {
       return;
     }
     event.preventDefault();
-    dragDepth += 1;
-    setDragOverlayVisible(true);
+    if (currentUser?.permissions.upload) {
+      dragDepth += 1;
+      setDragOverlayVisible(true);
+    }
   });
 
   window.addEventListener('dragover', (event) => {
-    if (viewMode !== 'drive' || activeDialogCleanup !== null || !isFileDrag(event)) {
+    if (
+      viewMode !== 'drive' ||
+      activeTab !== 'files' ||
+      activeDialogCleanup !== null ||
+      !isFileDrag(event)
+    ) {
       return;
     }
     event.preventDefault();
@@ -1728,12 +1948,22 @@ function bindGlobalDragAndDrop(): void {
   });
 
   window.addEventListener('drop', (event) => {
-    if (viewMode !== 'drive' || activeDialogCleanup !== null || !isFileDrag(event)) {
+    if (
+      viewMode !== 'drive' ||
+      activeTab !== 'files' ||
+      activeDialogCleanup !== null ||
+      !isFileDrag(event)
+    ) {
       return;
     }
     event.preventDefault();
     resetDragOverlay();
     closeContextMenu();
+
+    if (!currentUser?.permissions.upload) {
+      showToast('当前账号没有上传权限', 'warning');
+      return;
+    }
 
     if (!event.dataTransfer) {
       return;
@@ -1742,386 +1972,32 @@ function bindGlobalDragAndDrop(): void {
     if (files.length > 0) {
       enqueueUploads(files);
     } else if (skippedDirectories > 0) {
-      showSnackbarMessage('暂不支持直接拖入文件夹，请拖入文件', true, 4000);
+      showToast('暂不支持直接拖入文件夹，请拖入文件', 'warning');
     }
   });
 
   window.addEventListener('dragend', resetDragOverlay);
   window.addEventListener('blur', resetDragOverlay);
-}
 
-/* ==========================================================================
-   Public Share Page (/share/<uuid>)
-   ========================================================================== */
-
-function renderShareLoading(): void {
-  const shell = document.createElement('div');
-  shell.className = 'app-shell';
-
-  const stage = document.createElement('main');
-  stage.className = 'share-stage';
-
-  const card = document.createElement('section');
-  card.className = 'share-card share-card--center';
-  card.setAttribute('aria-busy', 'true');
-
-  const progressBar = createIndeterminateProgress(false);
-
-  const statusText = document.createElement('p');
-  statusText.className = 'share-status-text';
-  statusText.textContent = '正在加载...';
-
-  card.append(progressBar, statusText);
-  stage.appendChild(card);
-  shell.append(stage, createFooter());
-  appRoot.replaceChildren(shell);
-}
-
-function renderShareError(message: string, onRetry?: () => void): void {
-  const shell = document.createElement('div');
-  shell.className = 'app-shell';
-
-  const stage = document.createElement('main');
-  stage.className = 'share-stage';
-
-  const card = document.createElement('section');
-  card.className = 'share-card share-card--center';
-
-  const errorText = document.createElement('p');
-  errorText.className = 'share-error-text';
-  errorText.setAttribute('role', 'alert');
-  errorText.textContent = message;
-
-  card.appendChild(errorText);
-
-  if (onRetry) {
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'md-btn md-btn--text md-btn--text-primary';
-    retryBtn.textContent = '重试';
-    attachRipple(retryBtn);
-    retryBtn.addEventListener('click', onRetry);
-    card.appendChild(retryBtn);
-  }
-
-  stage.appendChild(card);
-  shell.append(stage, createFooter());
-  appRoot.replaceChildren(shell);
-}
-
-function renderFileShareView(share: PublicFileShare): void {
-  document.title = `${share.name} - Drive`;
-
-  const shell = document.createElement('div');
-  shell.className = 'app-shell';
-
-  const stage = document.createElement('main');
-  stage.className = 'share-stage';
-
-  const card = document.createElement('section');
-  card.className = 'share-card';
-  card.setAttribute('aria-label', '文件分享');
-
-  const header = document.createElement('div');
-  header.className = 'share-file-header';
-  header.innerHTML = SHARE_FILE_ICON;
-
-  const title = document.createElement('h1');
-  title.className = 'share-file-title';
-  title.textContent = share.name;
-  header.appendChild(title);
-
-  const meta = document.createElement('div');
-  meta.className = 'share-file-meta';
-
-  const sizeLine = document.createElement('span');
-  sizeLine.textContent = `大小：${formatFileSize(share.size)}`;
-  meta.appendChild(sizeLine);
-
-  const expiryFormatted = formatExpiryTimestamp(share.expiresAt);
-  if (expiryFormatted) {
-    const expiryLine = document.createElement('span');
-    expiryLine.textContent = `有效期至 ${expiryFormatted}`;
-    meta.appendChild(expiryLine);
-  }
-
-  const downloadBtn = document.createElement('button');
-  downloadBtn.type = 'button';
-  downloadBtn.className = 'md-btn md-btn--contained share-download-btn';
-  downloadBtn.textContent = '下载';
-  attachRipple(downloadBtn);
-  downloadBtn.addEventListener('click', () => {
-    triggerDownloadUrl(getPublicShareDownloadUrl(share.id), share.name);
+  // Backspace shortcut to navigate up a folder
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'Backspace' || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (
+      viewMode !== 'drive' ||
+      activeTab !== 'files' ||
+      activeDialogCleanup !== null ||
+      activeMenuCleanup !== null ||
+      adminController?.hasOpenDialog() ||
+      currentPath === '/' ||
+      isEditableElement(document.activeElement)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void loadDirectory(parentPath(currentPath), false);
   });
-
-  card.append(header, meta, downloadBtn);
-  stage.appendChild(card);
-  shell.append(stage, createFooter());
-  appRoot.replaceChildren(shell);
-}
-
-function renderFolderShareView(shareId: string, initialShare: PublicFolderShare): void {
-  document.title = `${initialShare.name} - Drive`;
-
-  let sharePath = normalizePath(initialShare.path || '/');
-  let shareItems = sortDriveItems(initialShare.items);
-  let shareLoading = false;
-  let shareListError: string | null = null;
-
-  const shell = document.createElement('div');
-  shell.className = 'app-shell';
-
-  const main = document.createElement('main');
-  main.className = 'drive-main';
-
-  const fileCard = document.createElement('section');
-  fileCard.className = 'file-card';
-  fileCard.setAttribute('aria-label', '文件夹分享');
-
-  const progressBar = createIndeterminateProgress(true);
-
-  const folderHeader = document.createElement('div');
-  folderHeader.className = 'share-folder-header';
-  folderHeader.innerHTML = FOLDER_ICON;
-
-  const headerInfo = document.createElement('div');
-  headerInfo.className = 'share-folder-header__info';
-
-  const folderTitle = document.createElement('h1');
-  folderTitle.className = 'share-folder-header__name';
-  folderTitle.textContent = initialShare.name;
-  folderTitle.title = initialShare.name;
-
-  const expiryEl = document.createElement('span');
-  expiryEl.className = 'share-folder-header__expiry';
-  const initialExpiry = formatExpiryTimestamp(initialShare.expiresAt);
-  expiryEl.textContent = initialExpiry ? `有效期至 ${initialExpiry}` : '有效期 24 小时';
-
-  headerInfo.append(folderTitle, expiryEl);
-  folderHeader.appendChild(headerInfo);
-
-  const listRegion = document.createElement('div');
-  listRegion.className = 'file-card__content';
-
-  fileCard.append(progressBar, folderHeader, listRegion);
-  main.appendChild(fileCard);
-  shell.append(main, createFooter());
-  appRoot.replaceChildren(shell);
-
-  const renderList = () => {
-    const fragment = document.createDocumentFragment();
-
-    if (shareListError) {
-      const errorBox = document.createElement('div');
-      errorBox.className = 'file-empty file-empty--error';
-
-      const message = document.createElement('span');
-      message.textContent = shareListError;
-
-      const retryBtn = document.createElement('button');
-      retryBtn.type = 'button';
-      retryBtn.className = 'md-btn md-btn--text md-btn--text-primary';
-      retryBtn.textContent = '重试';
-      attachRipple(retryBtn);
-      retryBtn.addEventListener('click', () => {
-        void loadSubfolder(sharePath, true);
-      });
-
-      errorBox.append(message, retryBtn);
-      fragment.appendChild(errorBox);
-      listRegion.replaceChildren(fragment);
-      return;
-    }
-
-    const hasParentRow = sharePath !== '/';
-    const list = document.createElement('ul');
-    list.className = 'file-list';
-
-    if (hasParentRow) {
-      const parentRow = document.createElement('li');
-      parentRow.className = 'file-row';
-      parentRow.tabIndex = 0;
-      parentRow.setAttribute('role', 'button');
-      parentRow.setAttribute('aria-label', '返回上一级目录');
-      parentRow.innerHTML = PARENT_ICON;
-
-      const nameEl = document.createElement('span');
-      nameEl.className = 'file-row__name';
-      nameEl.textContent = '..';
-
-      const pathHint = document.createElement('span');
-      pathHint.className = 'file-row__meta';
-      pathHint.textContent = sharePath;
-      pathHint.title = sharePath;
-
-      parentRow.append(nameEl, pathHint);
-      attachRipple(parentRow);
-
-      const navigateUp = () => {
-        void loadSubfolder(parentPath(sharePath), false);
-      };
-      parentRow.addEventListener('click', navigateUp);
-      parentRow.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          navigateUp();
-        }
-      });
-
-      list.appendChild(parentRow);
-    }
-
-    for (const item of shareItems) {
-      const row = document.createElement('li');
-      row.className = 'file-row';
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.innerHTML = item.isDir ? FOLDER_ICON : FILE_ICON;
-
-      const nameEl = document.createElement('span');
-      nameEl.className = 'file-row__name';
-      nameEl.textContent = item.name;
-      nameEl.title = item.name;
-
-      row.appendChild(nameEl);
-
-      if (!item.isDir) {
-        const sizeEl = document.createElement('span');
-        sizeEl.className = 'file-row__meta';
-        sizeEl.textContent = formatFileSize(item.size);
-        row.appendChild(sizeEl);
-      }
-
-      attachRipple(row);
-
-      const activateItem = () => {
-        const relPath = joinPath(sharePath, item.name);
-        if (item.isDir) {
-          void loadSubfolder(relPath, false);
-        } else {
-          triggerDownloadUrl(getPublicShareDownloadUrl(shareId, relPath), item.name);
-        }
-      };
-
-      row.addEventListener('click', activateItem);
-      row.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          activateItem();
-        }
-      });
-
-      list.appendChild(row);
-    }
-
-    if (hasParentRow || shareItems.length > 0) {
-      fragment.appendChild(list);
-    }
-
-    if (shareItems.length === 0 && !shareLoading) {
-      const empty = document.createElement('div');
-      empty.className = 'file-empty';
-      empty.textContent = '此目录为空';
-      fragment.appendChild(empty);
-    } else {
-      const spacer = document.createElement('div');
-      spacer.className = 'file-spacer';
-      fragment.appendChild(spacer);
-    }
-
-    listRegion.replaceChildren(fragment);
-  };
-
-  const loadSubfolder = async (nextPath: string, refresh: boolean) => {
-    const targetPath = normalizePath(nextPath);
-    shareAbortController?.abort();
-    const controller = new AbortController();
-    shareAbortController = controller;
-    const seq = ++shareRequestSeq;
-
-    shareLoading = true;
-    shareListError = null;
-    progressBar.hidden = false;
-
-    try {
-      const info = await getPublicShare(shareId, targetPath, refresh, controller.signal);
-      if (seq !== shareRequestSeq || viewMode !== 'share') {
-        return;
-      }
-      if (!info.isDir) {
-        renderFileShareView(info);
-        return;
-      }
-      sharePath = normalizePath(info.path || targetPath);
-      shareItems = sortDriveItems(info.items);
-      shareLoading = false;
-      shareListError = null;
-      progressBar.hidden = true;
-      renderList();
-    } catch (error) {
-      if (controller.signal.aborted || seq !== shareRequestSeq || viewMode !== 'share') {
-        return;
-      }
-      shareLoading = false;
-      progressBar.hidden = true;
-
-      if (error instanceof ApiError && error.status === 404) {
-        renderShareError(error.message);
-        return;
-      }
-
-      shareListError =
-        error instanceof ApiError
-          ? error.message
-          : error instanceof Error && error.message
-            ? error.message
-            : '加载目录失败，请稍后重试';
-      renderList();
-    }
-  };
-
-  renderList();
-}
-
-async function enterShareView(shareId: string): Promise<void> {
-  viewMode = 'share';
-  driveDom = null;
-  clearOverlays();
-  renderShareLoading();
-
-  shareAbortController?.abort();
-  const controller = new AbortController();
-  shareAbortController = controller;
-  const seq = ++shareRequestSeq;
-
-  try {
-    const info = await getPublicShare(shareId, '/', false, controller.signal);
-    if (seq !== shareRequestSeq || viewMode !== 'share') {
-      return;
-    }
-    if (info.isDir) {
-      renderFolderShareView(info.id, info);
-    } else {
-      renderFileShareView(info);
-    }
-  } catch (error) {
-    if (controller.signal.aborted || seq !== shareRequestSeq || viewMode !== 'share') {
-      return;
-    }
-    if (error instanceof ApiError && error.status === 404) {
-      renderShareError(error.message);
-      return;
-    }
-    const message =
-      error instanceof ApiError
-        ? error.message
-        : error instanceof Error && error.message
-          ? error.message
-          : '加载分享内容失败，请稍后重试';
-    renderShareError(message, () => {
-      void enterShareView(shareId);
-    });
-  }
 }
 
 function matchSharePath(pathname: string): string | null {
@@ -2139,17 +2015,18 @@ function matchSharePath(pathname: string): string | null {
 async function bootstrap(): Promise<void> {
   const shareId = matchSharePath(window.location.pathname);
   if (shareId) {
-    await enterShareView(shareId);
+    viewMode = 'share';
+    await mountShareView(appRoot, shareId);
     return;
   }
 
-  bindGlobalDragAndDrop();
+  bindGlobalInteractions();
   renderBoot();
 
   try {
     const session = await getSession();
     if (session) {
-      enterDrive(session.username);
+      enterAuthenticatedShell(session, false);
       return;
     }
     renderLogin();
