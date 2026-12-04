@@ -1,0 +1,83 @@
+name: Validate and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hmcl-drive-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python3 -m unittest discover -s tests -v
+      - run: python3 -m compileall -q backend
+      - run: bash -n deploy/deploy.sh
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run format:check
+      - run: npm --prefix frontend run build
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build frontend
+        run: npm --prefix frontend ci && npm --prefix frontend run build
+      - name: Install SSH password helper
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+      - name: Upload and deploy application
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER_USER="${SERVER_USER:-root}"
+          : "${SERVER_HOST:?Missing SERVER_HOST}" "${SSHPASS:?Missing SERVER_PASSWORD}"
+          ssh_options=(
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile=deploy/known_hosts
+            -o HostKeyAlgorithms=ssh-ed25519
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=3
+          )
+          target="$SERVER_USER@$SERVER_HOST"
+          # The known host key was copied from the existing trusted local SSH record.
+          # A changed server identity must be verified before updating that file.
+          remote_dir=$(sshpass -e ssh "${ssh_options[@]}" "$target" 'mktemp -d /tmp/hmcl-drive.XXXXXXXX')
+          [[ "$remote_dir" =~ ^/tmp/hmcl-drive\.[A-Za-z0-9]+$ ]]
+          cleanup() { sshpass -e ssh "${ssh_options[@]}" "$target" "rm -rf -- '$remote_dir'" || true; }
+          trap cleanup EXIT
+          tar -czf "$RUNNER_TEMP/hmcl-drive.tar.gz" \
+            backend/server.py \
+            frontend/dist \
+            hmcl-drive-web.service \
+            drive.caddy \
+            deploy/deploy.sh
+          sshpass -e scp "${ssh_options[@]}" "$RUNNER_TEMP/hmcl-drive.tar.gz" "$target:$remote_dir/source.tar.gz"
+          sshpass -e ssh "${ssh_options[@]}" "$target" \
+            "tar -xzf '$remote_dir/source.tar.gz' -C '$remote_dir' && if [ \"\$(id -u)\" -eq 0 ]; then bash '$remote_dir/deploy/deploy.sh' '$remote_dir' '$GITHUB_SHA'; else sudo -n bash '$remote_dir/deploy/deploy.sh' '$remote_dir' '$GITHUB_SHA'; fi"

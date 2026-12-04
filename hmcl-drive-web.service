@@ -1,0 +1,23 @@
+[Unit]
+Description=Personal cloud drive web gateway
+After=network.target openlist.service
+Wants=openlist.service
+
+[Service]
+Type=simple
+User=hmcldriveweb
+Group=hmcldriveweb
+WorkingDirectory=/opt/hmcl-drive-web
+ExecStart=/usr/bin/python3 /opt/hmcl-drive-web/server.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/hmcl-drive-web
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

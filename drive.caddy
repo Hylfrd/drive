@@ -1,0 +1,13 @@
+drive.hmcl-helper.cn {
+    @openlist path /admin /admin/*
+    handle @openlist {
+        reverse_proxy 127.0.0.1:5244 {
+            flush_interval -1
+        }
+    }
+    handle {
+        reverse_proxy 127.0.0.1:18082 {
+            flush_interval -1
+        }
+    }
+}
