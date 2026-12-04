@@ -26,6 +26,12 @@ class MockOpenListState:
         self.calls = []
         self.list_items = []
         self.get_by_path = {}
+        self.ping_status = 200
+        self.ping_body = 'pong'
+        self.storages_status = 200
+        self.storages = [
+            {'mount_path': '/139', 'driver': '139Yun', 'status': 'work'},
+        ]
         self.get_response = {
             'code': 200,
             'message': 'success',
@@ -44,6 +50,12 @@ class MockOpenListState:
         self.calls.clear()
         self.list_items = []
         self.get_by_path = {}
+        self.ping_status = 200
+        self.ping_body = 'pong'
+        self.storages_status = 200
+        self.storages = [
+            {'mount_path': '/139', 'driver': '139Yun', 'status': 'work'},
+        ]
         self.get_response = {
             'code': 200,
             'message': 'success',
@@ -71,6 +83,29 @@ def make_openlist_handler(state):
             self.send_header('Content-Length', str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == '/admin/ping':
+                raw = state.ping_body.encode('utf-8')
+                self.send_response(state.ping_status)
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == '/admin/api/admin/storage/list':
+                if self.headers.get('Authorization') != state.expected_token:
+                    self._send_json(200, {'code': 401, 'message': 'unauthorized', 'data': None})
+                    return
+                if state.storages_status != 200:
+                    self._send_json(state.storages_status, {'code': 500, 'message': 'error'})
+                    return
+                self._send_json(
+                    200,
+                    {'code': 200, 'message': 'success', 'data': {'content': state.storages}},
+                )
+                return
+            self._send_json(404, {'code': 404, 'message': 'not found', 'data': None})
 
         def do_POST(self):
             length = int(self.headers.get('Content-Length', '0'))
@@ -129,6 +164,29 @@ def make_openlist_handler(state):
             self._send_json(state.upload_status, state.upload_response)
 
     return MockOpenListHandler
+
+
+class PasswordHashTests(unittest.TestCase):
+    def test_hash_and_verify_pbkdf2_format(self):
+        h1 = SERVER.hash_password('correct-horse-123')
+        h2 = SERVER.hash_password('correct-horse-123')
+        self.assertNotEqual(h1, h2)
+        parts = h1.split('$')
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(parts[0], 'pbkdf2_sha256')
+        self.assertEqual(parts[1], '260000')
+        self.assertTrue(SERVER.verify_password('correct-horse-123', h1))
+        self.assertTrue(SERVER.verify_password('correct-horse-123', h2))
+        self.assertFalse(SERVER.verify_password('wrong-password', h1))
+        for bad_hash in [
+            '',
+            'plain',
+            'md5$100$aa$bb',
+            'pbkdf2_sha256$0$aa$bb',
+            'pbkdf2_sha256$100$not-base64!$bb',
+            None,
+        ]:
+            self.assertFalse(SERVER.verify_password('any', bad_hash))
 
 
 class PathSandboxTests(unittest.TestCase):
@@ -233,20 +291,32 @@ class DriveGatewayTests(unittest.TestCase):
         cls.openlist_url = f'http://{ol_host}:{ol_port}'
 
         cls.config_path = cls.base / 'credentials.json'
+        cls.users_path = cls.base / 'users.json'
         cls.shares_path = cls.base / 'shares.json'
-        cls.write_config()
+
+        # Precompute PBKDF2 hashes once for default test accounts.
+        cls.admin_hash = SERVER.hash_password('admin-pass')
+        cls.alice_hash = SERVER.hash_password('alice-pass')
+        cls.disabled_hash = SERVER.hash_password('disabled-pass')
 
         cls.orig_origin = SERVER.PUBLIC_ORIGIN
         cls.orig_config = SERVER.DRIVE_CONFIG
         cls.orig_static = SERVER.STATIC_DIR
+        cls.orig_users = SERVER.USERS_FILE
         cls.orig_shares = SERVER.SHARES_FILE
         cls.orig_clock = SERVER.CLOCK
         cls.orig_wall_clock = SERVER.WALL_CLOCK
+        cls.orig_start_time = SERVER.SERVER_START_TIME
 
         SERVER.PUBLIC_ORIGIN = 'https://drive.hmcl-helper.cn'
         SERVER.DRIVE_CONFIG = cls.config_path
         SERVER.STATIC_DIR = cls.static_dir
+        SERVER.USERS_FILE = cls.users_path
         SERVER.SHARES_FILE = cls.shares_path
+        SERVER.SERVER_START_TIME = 900.0
+
+        cls.write_config()
+        cls.write_users()
 
         cls.gateway_server = SERVER.DriveHTTPServer(('127.0.0.1', 0), SERVER.Handler)
         cls.gateway_thread = threading.Thread(
@@ -266,34 +336,91 @@ class DriveGatewayTests(unittest.TestCase):
         SERVER.PUBLIC_ORIGIN = cls.orig_origin
         SERVER.DRIVE_CONFIG = cls.orig_config
         SERVER.STATIC_DIR = cls.orig_static
+        SERVER.USERS_FILE = cls.orig_users
         SERVER.SHARES_FILE = cls.orig_shares
         SERVER.CLOCK = cls.orig_clock
         SERVER.WALL_CLOCK = cls.orig_wall_clock
+        SERVER.SERVER_START_TIME = cls.orig_start_time
         cls.tmpdir.cleanup()
 
     @classmethod
-    def write_config(cls, extra_users=None):
-        users = {'user-token-1': {'name': 'alice', 'root': '/139'}}
-        if extra_users:
-            users.update(extra_users)
+    def write_config(cls, redirect_key='openlist', seed_users=None):
         payload = {
             'openlistUrl': cls.openlist_url,
             'openlistSubpath': '/admin',
             'openlistToken': cls.openlist_state.expected_token,
-            'adminToken': 'admin-secret',
-            'users': users,
+            'openlistRedirectKey': redirect_key,
         }
+        if seed_users is not None:
+            payload['seedUsers'] = seed_users
         cls.config_path.write_text(json.dumps(payload), encoding='utf-8')
+
+    @classmethod
+    def make_user_record(
+        cls,
+        password_hash,
+        display_name='User',
+        role='user',
+        enabled=True,
+        root='/139',
+        hidden=None,
+        permissions=None,
+    ):
+        perms = {key: True for key in SERVER.PERMISSION_KEYS}
+        if permissions:
+            perms.update(permissions)
+        return {
+            'displayName': display_name,
+            'passwordHash': password_hash,
+            'role': role,
+            'enabled': enabled,
+            'root': root,
+            'hidden': list(hidden or []),
+            'permissions': perms,
+            'createdAt': 1699990000,
+            'updatedAt': 1699990000,
+            'lastLoginAt': None,
+        }
+
+    @classmethod
+    def write_users(cls, extra_users=None):
+        users = {
+            'admin': cls.make_user_record(
+                cls.admin_hash,
+                display_name='管理员',
+                role='admin',
+                root='/139',
+            ),
+            'alice': cls.make_user_record(
+                cls.alice_hash,
+                display_name='Alice',
+                role='user',
+                root='/139',
+            ),
+            'disabled_u': cls.make_user_record(
+                cls.disabled_hash,
+                display_name='Disabled User',
+                role='user',
+                enabled=False,
+                root='/139',
+            ),
+        }
+        if extra_users:
+            users.update(extra_users)
+        cls.users_path.write_text(json.dumps(users, ensure_ascii=False), encoding='utf-8')
 
     def setUp(self):
         self.now = 1000.0
         self.wall_now = 1700000000.0
         SERVER.CLOCK = lambda: self.now
         SERVER.WALL_CLOCK = lambda: self.wall_now
+        SERVER.SERVER_START_TIME = 900.0
         SERVER.PUBLIC_ORIGIN = 'https://drive.hmcl-helper.cn'
+        SERVER.USERS_FILE = self.users_path
         SERVER.SHARES_FILE = self.shares_path
         self.shares_path.unlink(missing_ok=True)
         self.write_config()
+        self.write_users()
         self.openlist_state.reset()
         with SERVER.STATE_LOCK:
             SERVER.SESSIONS.clear()
@@ -310,11 +437,11 @@ class DriveGatewayTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def login_as_user(self, token='user-token-1', ip='198.51.100.10'):
+    def login_as(self, username='alice', password='alice-pass', ip='198.51.100.10'):
         status, headers, body = self.request(
             'POST',
             '/drive-api/login',
-            json.dumps({'token': token}).encode('utf-8'),
+            json.dumps({'username': username, 'password': password}).encode('utf-8'),
             {
                 'Origin': SERVER.PUBLIC_ORIGIN,
                 'Content-Type': 'application/json',
@@ -325,24 +452,69 @@ class DriveGatewayTests(unittest.TestCase):
         cookie_pair = headers['set-cookie'].split(';', 1)[0]
         return cookie_pair, headers, json.loads(body.decode('utf-8'))
 
-    def test_admin_token_redirects_without_cookie(self):
-        status, headers, body = self.request(
+    def test_openlist_redirect_with_empty_and_matching_password(self):
+        for idx, password in enumerate(['', 'openlist']):
+            with self.subTest(password=password):
+                status, headers, body = self.request(
+                    'POST',
+                    '/drive-api/login',
+                    json.dumps({'username': 'openlist', 'password': password}).encode('utf-8'),
+                    {
+                        'Origin': SERVER.PUBLIC_ORIGIN,
+                        'Content-Type': 'application/json',
+                        'X-Forwarded-For': f'198.51.100.{idx + 1}',
+                    },
+                )
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body.decode('utf-8')), {'redirect': '/admin'})
+                self.assertNotIn('set-cookie', headers)
+
+        # Wrong password with redirect username does not redirect.
+        status, _, _ = self.request(
             'POST',
             '/drive-api/login',
-            json.dumps({'token': 'admin-secret'}).encode('utf-8'),
+            json.dumps({'username': 'openlist', 'password': 'wrong'}).encode('utf-8'),
             {
                 'Origin': SERVER.PUBLIC_ORIGIN,
                 'Content-Type': 'application/json',
-                'X-Forwarded-For': '198.51.100.1',
+                'X-Forwarded-For': '198.51.100.9',
             },
         )
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body.decode('utf-8')), {'redirect': '/admin'})
-        self.assertNotIn('set-cookie', headers)
+        self.assertEqual(status, 401)
+
+    def test_seed_users_fallback_when_users_file_missing(self):
+        self.users_path.unlink(missing_ok=True)
+        self.write_config(
+            seed_users={
+                'seeded': {
+                    'displayName': 'Seeded Admin',
+                    'password': 'seed-password-123',
+                    'role': 'admin',
+                    'root': '/139',
+                    'hidden': ['AI空间'],
+                }
+            }
+        )
+        _, _, payload = self.login_as('seeded', 'seed-password-123', ip='198.51.100.12')
+        self.assertEqual(payload['username'], 'seeded')
+        self.assertEqual(payload['displayName'], 'Seeded Admin')
+        self.assertEqual(payload['role'], 'admin')
+        disk = self.users_path.read_text(encoding='utf-8')
+        self.assertNotIn('seed-password-123', disk)
+        self.assertIn('pbkdf2_sha256$260000$', disk)
 
     def test_user_login_session_logout_and_cookie_attributes(self):
-        cookie, headers, payload = self.login_as_user()
-        self.assertEqual(payload, {'username': 'alice'})
+        cookie, headers, payload = self.login_as()
+        self.assertEqual(payload['username'], 'alice')
+        self.assertEqual(payload['displayName'], 'Alice')
+        self.assertEqual(payload['role'], 'user')
+        self.assertEqual(payload['permissions'], {k: True for k in SERVER.PERMISSION_KEYS})
+        self.assertNotIn('passwordHash', payload)
+
+        # Login updates lastLoginAt in users.json.
+        stored = json.loads(self.users_path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['alice']['lastLoginAt'], int(self.wall_now))
+
         set_cookie = headers['set-cookie']
         self.assertIn('__Secure-drive-session=', set_cookie)
         self.assertIn('Path=/drive-api', set_cookie)
@@ -355,7 +527,13 @@ class DriveGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(
             json.loads(body.decode('utf-8')),
-            {'authenticated': True, 'username': 'alice'},
+            {
+                'authenticated': True,
+                'username': 'alice',
+                'displayName': 'Alice',
+                'role': 'user',
+                'permissions': {k: True for k in SERVER.PERMISSION_KEYS},
+            },
         )
 
         status, logout_headers, body = self.request(
@@ -370,25 +548,67 @@ class DriveGatewayTests(unittest.TestCase):
         status, _, _ = self.request('GET', '/drive-api/session', headers={'Cookie': cookie})
         self.assertEqual(status, 401)
 
+    def test_disabled_user_cannot_login_and_live_disable_invalidates_session(self):
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/login',
+            json.dumps({'username': 'disabled_u', 'password': 'disabled-pass'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'X-Forwarded-For': '198.51.100.20',
+            },
+        )
+        self.assertEqual(status, 403, body)
+
+        # Disabling an active user invalidates their existing session immediately.
+        alice_cookie, _, _ = self.login_as('alice', 'alice-pass', ip='198.51.100.21')
+        admin_cookie, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.22')
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/update',
+            json.dumps({'username': 'alice', 'enabled': False}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': admin_cookie,
+            },
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request('GET', '/drive-api/session', headers={'Cookie': alice_cookie})
+        self.assertEqual(status, 401)
+
     def test_http_origin_omits_secure_cookie_attribute(self):
         SERVER.PUBLIC_ORIGIN = 'http://127.0.0.1:5173'
-        _, headers, _ = self.login_as_user()
+        _, headers, _ = self.login_as()
         set_cookie = headers['set-cookie']
         self.assertIn('__Secure-drive-session=', set_cookie)
         self.assertNotIn('Secure;', set_cookie)
         self.assertNotIn('; Secure', set_cookie)
 
-    def test_dynamic_credentials_reload_without_restart(self):
-        self.write_config(extra_users={'bob-token': {'name': 'bob', 'root': '/bob'}})
-        _, _, payload = self.login_as_user(token='bob-token', ip='198.51.100.2')
-        self.assertEqual(payload, {'username': 'bob'})
-
     def test_unauthenticated_api_requests_return_401(self):
-        for path in ['/drive-api/session', '/drive-api/list', '/drive-api/download?path=/a.txt']:
+        for path in [
+            '/drive-api/session',
+            '/drive-api/list',
+            '/drive-api/download?path=/a.txt',
+            '/drive-api/admin/overview',
+            '/drive-api/admin/users',
+            '/drive-api/admin/shares',
+        ]:
             with self.subTest(path=path):
                 status, _, _ = self.request('GET', path)
                 self.assertEqual(status, 401)
-        for path in ['/drive-api/mkdir', '/drive-api/delete']:
+        for path in [
+            '/drive-api/mkdir',
+            '/drive-api/delete',
+            '/drive-api/rename',
+            '/drive-api/share',
+            '/drive-api/admin/users',
+            '/drive-api/admin/users/update',
+            '/drive-api/admin/users/password',
+            '/drive-api/admin/users/delete',
+            '/drive-api/admin/shares/revoke',
+        ]:
             with self.subTest(path=path):
                 status, _, _ = self.request(
                     'POST',
@@ -416,10 +636,10 @@ class DriveGatewayTests(unittest.TestCase):
             'Content-Type': 'application/json',
             'X-Forwarded-For': ip,
         }
-        wrong = json.dumps({'token': 'wrong'}).encode('utf-8')
-        good = json.dumps({'token': 'user-token-1'}).encode('utf-8')
+        wrong = json.dumps({'username': 'alice', 'password': 'wrong'}).encode('utf-8')
+        missing = json.dumps({'username': 'nobody', 'password': 'wrong'}).encode('utf-8')
+        good = json.dumps({'username': 'alice', 'password': 'alice-pass'}).encode('utf-8')
 
-        # Attempt 1 fails with 401.
         status, _, _ = self.request('POST', '/drive-api/login', wrong, headers)
         self.assertEqual(status, 401)
 
@@ -428,16 +648,16 @@ class DriveGatewayTests(unittest.TestCase):
         status, _, _ = self.request('POST', '/drive-api/login', wrong, headers)
         self.assertEqual(status, 429)
 
-        # Attempts 2, 3, 4 fail with 401; attempt 5 locks IP for 300s.
-        for _ in range(3):
+        # Attempts 2, 3, 4 fail with 401 (including missing username); attempt 5 locks for 300s.
+        for payload in [missing, wrong, missing]:
             self.now += 3.5
-            status, _, _ = self.request('POST', '/drive-api/login', wrong, headers)
+            status, _, _ = self.request('POST', '/drive-api/login', payload, headers)
             self.assertEqual(status, 401)
         self.now += 3.5
         status, _, _ = self.request('POST', '/drive-api/login', wrong, headers)
         self.assertEqual(status, 429)
 
-        # Even the valid token is blocked while locked out.
+        # Even valid credentials are blocked while locked out.
         self.now += 100.0
         status, _, _ = self.request('POST', '/drive-api/login', good, headers)
         self.assertEqual(status, 429)
@@ -456,19 +676,21 @@ class DriveGatewayTests(unittest.TestCase):
             self.assertNotIn(ip, SERVER.ATTEMPTS)
 
     def test_csrf_origin_and_upload_header_checks(self):
-        cookie, _, _ = self.login_as_user()
+        cookie, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.25')
 
-        status, _, _ = self.request(
-            'POST',
-            '/drive-api/mkdir',
-            b'{"path":"/","name":"a"}',
-            {
-                'Origin': 'https://evil.example',
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 403)
+        for path in ['/drive-api/mkdir', '/drive-api/admin/users']:
+            with self.subTest(path=path):
+                status, _, _ = self.request(
+                    'POST',
+                    path,
+                    b'{"path":"/","name":"a"}',
+                    {
+                        'Origin': 'https://evil.example',
+                        'Content-Type': 'application/json',
+                        'Cookie': cookie,
+                    },
+                )
+                self.assertEqual(status, 403)
 
         status, _, _ = self.request(
             'POST',
@@ -502,8 +724,113 @@ class DriveGatewayTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
 
+    def test_permission_enforcement_across_all_six_gated_endpoints_and_live_updates(self):
+        self.write_users(
+            extra_users={
+                'readonly': self.make_user_record(
+                    self.alice_hash,
+                    display_name='Read Only',
+                    role='user',
+                    root='/139',
+                    permissions={key: False for key in SERVER.PERMISSION_KEYS},
+                )
+            }
+        )
+        ro_cookie, _, _ = self.login_as('readonly', 'alice-pass', ip='198.51.100.28')
+        admin_cookie, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.29')
+        ro_json = {
+            'Origin': SERVER.PUBLIC_ORIGIN,
+            'Content-Type': 'application/json',
+            'Cookie': ro_cookie,
+        }
+
+        # Listing is allowed for any authenticated enabled user.
+        status, _, _ = self.request('GET', '/drive-api/list?path=/', headers={'Cookie': ro_cookie})
+        self.assertEqual(status, 200)
+
+        # All 6 gated endpoints return 403 without hitting OpenList.
+        self.openlist_state.calls.clear()
+        status, _, _ = self.request(
+            'GET',
+            '/drive-api/download?path=/report.pdf',
+            headers={'Cookie': ro_cookie},
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self.request(
+            'PUT',
+            '/drive-api/upload?path=/test.txt',
+            b'abc',
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'X-Drive-Upload': '1',
+                'Content-Length': '3',
+                'Cookie': ro_cookie,
+            },
+        )
+        self.assertEqual(status, 403)
+
+        for route, payload in [
+            ('/drive-api/mkdir', {'path': '/', 'name': 'dir'}),
+            ('/drive-api/rename', {'path': '/', 'name': 'a.txt', 'newName': 'b.txt'}),
+            ('/drive-api/delete', {'path': '/', 'names': ['a.txt']}),
+            ('/drive-api/share', {'path': '/', 'name': 'report.pdf'}),
+        ]:
+            with self.subTest(route=route):
+                status, _, _ = self.request(
+                    'POST',
+                    route,
+                    json.dumps(payload).encode('utf-8'),
+                    ro_json,
+                )
+                self.assertEqual(status, 403)
+        self.assertEqual(self.openlist_state.calls, [])
+
+        # Admin grants mkdir & download mid-session -> takes effect immediately without relogin.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/update',
+            json.dumps(
+                {'username': 'readonly', 'permissions': {'mkdir': True, 'download': True}}
+            ).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': admin_cookie,
+            },
+        )
+        self.assertEqual(status, 200)
+
+        status, _, body = self.request('GET', '/drive-api/session', headers={'Cookie': ro_cookie})
+        self.assertEqual(status, 200)
+        perms = json.loads(body.decode('utf-8'))['permissions']
+        self.assertTrue(perms['mkdir'])
+        self.assertTrue(perms['download'])
+        self.assertFalse(perms['delete'])
+
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/mkdir',
+            json.dumps({'path': '/', 'name': 'allowed-dir'}).encode('utf-8'),
+            ro_json,
+        )
+        self.assertEqual(status, 201)
+        status, _, _ = self.request(
+            'GET',
+            '/drive-api/download?path=/report.pdf',
+            headers={'Cookie': ro_cookie},
+        )
+        self.assertEqual(status, 302)
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/delete',
+            json.dumps({'path': '/', 'names': ['a.txt']}).encode('utf-8'),
+            ro_json,
+        )
+        self.assertEqual(status, 403)
+
     def test_list_sorts_folders_first_and_enforces_path_jail(self):
-        cookie, _, _ = self.login_as_user()
+        cookie, _, _ = self.login_as()
         self.openlist_state.list_items = [
             {'name': 'z.txt', 'is_dir': False, 'size': 12, 'modified': '2026-12-01T00:00:00Z'},
             {'name': 'beta', 'is_dir': True, 'size': 0, 'modified': '2026-12-02T00:00:00Z'},
@@ -547,7 +874,7 @@ class DriveGatewayTests(unittest.TestCase):
         self.assertEqual(self.openlist_state.calls, [])
 
     def test_download_redirects_302_and_validates_raw_url(self):
-        cookie, _, _ = self.login_as_user()
+        cookie, _, _ = self.login_as()
 
         status, headers, body = self.request(
             'GET',
@@ -564,7 +891,6 @@ class DriveGatewayTests(unittest.TestCase):
         self.assertEqual(headers['referrer-policy'], 'no-referrer')
         self.assertEqual(self.openlist_state.calls[0]['body'], {'path': '/139/docs/report.pdf'})
 
-        # Root cannot be downloaded.
         status, _, _ = self.request(
             'GET',
             '/drive-api/download?path=/',
@@ -572,7 +898,6 @@ class DriveGatewayTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
-        # Directory cannot be downloaded.
         self.openlist_state.get_response = {
             'code': 200,
             'message': 'success',
@@ -585,7 +910,6 @@ class DriveGatewayTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
-        # Non-http(s) or CRLF-containing raw_url is rejected.
         for bad_url in [
             'javascript:alert(1)',
             'file:///etc/passwd',
@@ -606,7 +930,7 @@ class DriveGatewayTests(unittest.TestCase):
                 self.assertEqual(status, 502)
 
     def test_mkdir_validates_name_and_forwards_full_path(self):
-        cookie, _, _ = self.login_as_user()
+        cookie, _, _ = self.login_as()
         headers = {
             'Origin': SERVER.PUBLIC_ORIGIN,
             'Content-Type': 'application/json',
@@ -637,7 +961,7 @@ class DriveGatewayTests(unittest.TestCase):
         self.assertEqual(self.openlist_state.calls, [])
 
     def test_delete_validates_batch_and_forwards_to_openlist(self):
-        cookie, _, _ = self.login_as_user()
+        cookie, _, _ = self.login_as()
         headers = {
             'Origin': SERVER.PUBLIC_ORIGIN,
             'Content-Type': 'application/json',
@@ -668,7 +992,7 @@ class DriveGatewayTests(unittest.TestCase):
                 self.assertEqual(status, 400)
 
     def test_streaming_upload_multi_chunk_and_unicode_path(self):
-        cookie, _, _ = self.login_as_user()
+        cookie, _, _ = self.login_as()
         payload = bytes(range(256)) * 800  # 204,800 bytes (> 3 x 64 KiB chunks)
         encoded_path = quote('/文档/测试 100%.bin', safe='')
 
@@ -732,7 +1056,6 @@ class DriveGatewayTests(unittest.TestCase):
         finally:
             SERVER.MAX_UPLOAD_BYTES = orig_limit
 
-        # Root path upload rejected with 400.
         status, _, _ = self.request(
             'PUT',
             '/drive-api/upload?path=/',
@@ -748,23 +1071,23 @@ class DriveGatewayTests(unittest.TestCase):
 
     def test_hidden_entries_filtered_and_blocked_across_all_endpoints(self):
         hidden_list = ['我的应用收藏', 'AI空间', '阿散「转存查看」', '手机图片']
-        self.write_config(
+        self.write_users(
             extra_users={
-                'hidden-user': {
-                    'name': 'restricted',
-                    'root': '/139',
-                    'hidden': hidden_list,
-                }
+                'restricted': self.make_user_record(
+                    self.alice_hash,
+                    display_name='Restricted',
+                    root='/139',
+                    hidden=hidden_list,
+                )
             }
         )
-        cookie, _, _ = self.login_as_user(token='hidden-user', ip='198.51.100.88')
+        cookie, _, _ = self.login_as('restricted', 'alice-pass', ip='198.51.100.88')
         json_headers = {
             'Origin': SERVER.PUBLIC_ORIGIN,
             'Content-Type': 'application/json',
             'Cookie': cookie,
         }
 
-        # Root list filters out hidden top-level entries.
         self.openlist_state.list_items = [
             {'name': 'AI空间', 'is_dir': True, 'size': 0, 'modified': '2026-12-01T00:00:00Z'},
             {'name': '手机图片', 'is_dir': True, 'size': 0, 'modified': '2026-12-01T00:00:00Z'},
@@ -778,7 +1101,6 @@ class DriveGatewayTests(unittest.TestCase):
         names = [item['name'] for item in json.loads(body.decode('utf-8'))['items']]
         self.assertEqual(names, ['公开资料', 'notes.txt'])
 
-        # Same-named subfolder inside a visible directory is still visible.
         self.openlist_state.list_items = [
             {'name': 'AI空间', 'is_dir': True, 'size': 0, 'modified': '2026-12-01T00:00:00Z'},
         ]
@@ -855,6 +1177,706 @@ class DriveGatewayTests(unittest.TestCase):
 
         self.assertEqual(self.openlist_state.calls, [])
 
+    def test_rename_happy_path_noop_validation_hidden_auth_and_csrf(self):
+        self.write_users(
+            extra_users={
+                'renamer': self.make_user_record(
+                    self.alice_hash,
+                    display_name='Renamer',
+                    root='/139',
+                    hidden=['AI空间', '手机图片'],
+                )
+            }
+        )
+        cookie, _, _ = self.login_as('renamer', 'alice-pass', ip='198.51.100.31')
+        headers = {
+            'Origin': SERVER.PUBLIC_ORIGIN,
+            'Content-Type': 'application/json',
+            'Cookie': cookie,
+        }
+
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/rename',
+            json.dumps({'path': '/docs', 'name': 'old.txt', 'newName': 'new.txt'}).encode('utf-8'),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'ok': True})
+        self.assertEqual(self.openlist_state.calls[0]['path'], '/admin/api/fs/rename')
+        self.assertEqual(
+            self.openlist_state.calls[0]['body'],
+            {'path': '/139/docs/old.txt', 'name': 'new.txt'},
+        )
+
+        self.openlist_state.calls.clear()
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/rename',
+            json.dumps({'path': '/', 'name': '旧目录', 'newName': '新目录'}).encode('utf-8'),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'ok': True})
+        self.assertEqual(
+            self.openlist_state.calls[0]['body'],
+            {'path': '/139/旧目录', 'name': '新目录'},
+        )
+
+        # No-op rename with identical name does not hit OpenList.
+        self.openlist_state.calls.clear()
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/rename',
+            json.dumps({'path': '/docs', 'name': 'same.txt', 'newName': 'same.txt'}).encode(
+                'utf-8'
+            ),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'ok': True})
+        self.assertEqual(self.openlist_state.calls, [])
+
+        for bad_payload in [
+            {'path': '/docs', 'name': '../bad', 'newName': 'ok.txt'},
+            {'path': '/docs', 'name': 'ok.txt', 'newName': 'a/b'},
+            {'path': '/docs', 'name': 'ok.txt', 'newName': ''},
+            {'path': '/docs', 'name': 'ok.txt', 'newName': 'bad\x00name'},
+            {'path': '/../other', 'name': 'a.txt', 'newName': 'b.txt'},
+        ]:
+            with self.subTest(bad_payload=bad_payload):
+                status, _, _ = self.request(
+                    'POST',
+                    '/drive-api/rename',
+                    json.dumps(bad_payload).encode('utf-8'),
+                    headers,
+                )
+                self.assertEqual(status, 400)
+        self.assertEqual(self.openlist_state.calls, [])
+
+        for hidden_payload in [
+            {'path': '/', 'name': 'AI空间', 'newName': 'visible'},
+            {'path': '/', 'name': 'AI空间', 'newName': 'AI空间'},
+            {'path': '/', 'name': 'visible', 'newName': '手机图片'},
+            {'path': '/AI空间', 'name': 'secret.txt', 'newName': 'other.txt'},
+        ]:
+            with self.subTest(hidden_payload=hidden_payload):
+                status, _, _ = self.request(
+                    'POST',
+                    '/drive-api/rename',
+                    json.dumps(hidden_payload).encode('utf-8'),
+                    headers,
+                )
+                self.assertEqual(status, 404)
+        self.assertEqual(self.openlist_state.calls, [])
+
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/rename',
+            b'{"path":"/","name":"a","newName":"b"}',
+            {'Origin': SERVER.PUBLIC_ORIGIN, 'Content-Type': 'application/json'},
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/rename',
+            b'{"path":"/","name":"a","newName":"b"}',
+            {
+                'Origin': 'https://evil.example',
+                'Content-Type': 'application/json',
+                'Cookie': cookie,
+            },
+        )
+        self.assertEqual(status, 403)
+
+    def test_share_creation_persistence_auth_csrf_and_hidden(self):
+        self.write_users(
+            extra_users={
+                'sharer': self.make_user_record(
+                    self.alice_hash,
+                    display_name='Sharer',
+                    root='/139',
+                    hidden=['AI空间'],
+                )
+            }
+        )
+        cookie, _, _ = self.login_as('sharer', 'alice-pass', ip='198.51.100.32')
+        headers = {
+            'Origin': SERVER.PUBLIC_ORIGIN,
+            'Content-Type': 'application/json',
+            'Cookie': cookie,
+        }
+
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            headers,
+        )
+        self.assertEqual(status, 201, body)
+        result = json.loads(body.decode('utf-8'))
+        share_id = result['id']
+        self.assertRegex(share_id, SERVER.UUID_RE)
+        self.assertEqual(result['url'], f'https://drive.hmcl-helper.cn/share/{share_id}')
+        self.assertEqual(result['expiresAt'], int(self.wall_now) + 86400)
+
+        raw_disk = self.shares_path.read_text(encoding='utf-8')
+        self.assertNotIn(self.openlist_state.expected_token, raw_disk)
+        self.assertNotIn('pbkdf2_sha256', raw_disk)
+        stored = json.loads(raw_disk)[share_id]
+        self.assertEqual(stored['targetPath'], '/139/docs/report.pdf')
+        self.assertEqual(stored['name'], 'report.pdf')
+        self.assertFalse(stored['isDir'])
+        self.assertEqual(stored['createdBy'], 'sharer')
+        self.assertEqual(stored['createdAt'], int(self.wall_now))
+        self.assertEqual(stored['expiresAt'], int(self.wall_now) + 86400)
+
+        self.openlist_state.calls.clear()
+        for hidden_payload in [
+            {'path': '/', 'name': 'AI空间'},
+            {'path': '/AI空间', 'name': 'secret.pdf'},
+        ]:
+            with self.subTest(hidden_payload=hidden_payload):
+                status, _, _ = self.request(
+                    'POST',
+                    '/drive-api/share',
+                    json.dumps(hidden_payload).encode('utf-8'),
+                    headers,
+                )
+                self.assertEqual(status, 404)
+        self.assertEqual(self.openlist_state.calls, [])
+
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/share',
+            b'{"path":"/","name":"report.pdf"}',
+            {'Origin': SERVER.PUBLIC_ORIGIN, 'Content-Type': 'application/json'},
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/share',
+            b'{"path":"/","name":"report.pdf"}',
+            {
+                'Origin': 'https://evil.example',
+                'Content-Type': 'application/json',
+                'Cookie': cookie,
+            },
+        )
+        self.assertEqual(status, 403)
+
+    def test_public_share_file_page_info_and_download(self):
+        cookie, _, _ = self.login_as(ip='198.51.100.33')
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+        share = json.loads(body.decode('utf-8'))
+        share_id = share['id']
+
+        for page_route in [f'/share/{share_id}', f'/share/{share_id}/']:
+            with self.subTest(page_route=page_route):
+                status, hdrs, page_body = self.request('GET', page_route)
+                self.assertEqual(status, 200)
+                self.assertIn(b'<h1>Drive</h1>', page_body)
+                self.assertEqual(hdrs['content-type'], 'text/html; charset=utf-8')
+                self.assertEqual(hdrs['cache-control'], 'no-store')
+
+        for bad_page, expected_status in [
+            ('/share/..', 400),
+            ('/share/%2e%2e', 400),
+            ('/share/a\\b', 400),
+            ('/share/a%00b', 400),
+            ('/share/a/b', 404),
+            ('/share/', 404),
+        ]:
+            with self.subTest(bad_page=bad_page):
+                status, _, _ = self.request('GET', bad_page)
+                self.assertEqual(status, expected_status)
+
+        status, _, info_body = self.request('GET', f'/drive-api/public/share/{share_id}')
+        self.assertEqual(status, 200, info_body)
+        info = json.loads(info_body.decode('utf-8'))
+        self.assertEqual(
+            info,
+            {
+                'id': share_id,
+                'name': 'report.pdf',
+                'isDir': False,
+                'size': 4096,
+                'modified': '2026-12-04T00:00:00Z',
+                'expiresAt': share['expiresAt'],
+            },
+        )
+        self.assertNotIn('targetPath', info)
+        self.assertNotIn('createdBy', info)
+
+        status, dl_headers, dl_body = self.request(
+            'GET',
+            f'/drive-api/public/share/{share_id}/download',
+        )
+        self.assertEqual(status, 302)
+        self.assertEqual(dl_body, b'')
+        self.assertEqual(
+            dl_headers['location'],
+            'https://cdn.example.com/signed/report.pdf?sig=abc',
+        )
+        self.assertEqual(dl_headers['cache-control'], 'no-store')
+        self.assertEqual(dl_headers['referrer-policy'], 'no-referrer')
+
+    def test_public_share_folder_listing_jail_and_download(self):
+        self.openlist_state.get_by_path['/139/docs/shared-dir'] = {
+            'code': 200,
+            'message': 'success',
+            'data': {'name': 'shared-dir', 'is_dir': True, 'size': 0, 'modified': ''},
+        }
+        self.openlist_state.get_by_path['/139/docs/shared-dir/sub/a.txt'] = {
+            'code': 200,
+            'message': 'success',
+            'data': {
+                'name': 'a.txt',
+                'is_dir': False,
+                'size': 55,
+                'modified': '2026-12-04T01:00:00Z',
+                'raw_url': 'https://cdn.example.com/signed/a.txt',
+            },
+        }
+        cookie, _, _ = self.login_as(ip='198.51.100.34')
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'shared-dir'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+        share = json.loads(body.decode('utf-8'))
+        share_id = share['id']
+
+        self.openlist_state.calls.clear()
+        self.openlist_state.list_items = [
+            {'name': 'b.txt', 'is_dir': False, 'size': 20, 'modified': '2026-12-04T00:00:00Z'},
+            {'name': 'inner', 'is_dir': True, 'size': 0, 'modified': '2026-12-04T00:00:00Z'},
+            {'name': 'a.txt', 'is_dir': False, 'size': 55, 'modified': '2026-12-04T01:00:00Z'},
+        ]
+        status, _, list_body = self.request(
+            'GET',
+            f'/drive-api/public/share/{share_id}?path=/sub&refresh=1',
+        )
+        self.assertEqual(status, 200, list_body)
+        data = json.loads(list_body.decode('utf-8'))
+        self.assertEqual(data['id'], share_id)
+        self.assertEqual(data['name'], 'shared-dir')
+        self.assertTrue(data['isDir'])
+        self.assertEqual(data['path'], '/sub')
+        self.assertEqual([item['name'] for item in data['items']], ['inner', 'a.txt', 'b.txt'])
+        self.assertEqual(data['expiresAt'], share['expiresAt'])
+        self.assertNotIn('targetPath', data)
+        self.assertNotIn('createdBy', data)
+        self.assertEqual(
+            self.openlist_state.calls[0]['body'],
+            {'path': '/139/docs/shared-dir/sub', 'refresh': True, 'page': 1, 'per_page': 0},
+        )
+
+        self.openlist_state.calls.clear()
+        status, _, _ = self.request(
+            'GET',
+            f'/drive-api/public/share/{share_id}?path=/../secret',
+        )
+        self.assertEqual(status, 400)
+        status, _, _ = self.request(
+            'GET',
+            f'/drive-api/public/share/{share_id}/download?path=/../secret.txt',
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(self.openlist_state.calls, [])
+
+        status, dl_headers, _ = self.request(
+            'GET',
+            f'/drive-api/public/share/{share_id}/download?path=/sub/a.txt',
+        )
+        self.assertEqual(status, 302)
+        self.assertEqual(dl_headers['location'], 'https://cdn.example.com/signed/a.txt')
+        self.assertEqual(
+            self.openlist_state.calls[0]['body'],
+            {'path': '/139/docs/shared-dir/sub/a.txt'},
+        )
+
+        for root_dl in [
+            f'/drive-api/public/share/{share_id}/download',
+            f'/drive-api/public/share/{share_id}/download?path=/',
+        ]:
+            with self.subTest(root_dl=root_dl):
+                status, _, _ = self.request('GET', root_dl)
+                self.assertEqual(status, 400)
+
+    def test_public_share_expiration_pruning_and_invalid_uuids(self):
+        for bad_id in [
+            '00000000-0000-4000-8000-000000000000',
+            'not-a-uuid',
+            '550E8400-E29B-41D4-A716-446655440000',
+        ]:
+            with self.subTest(bad_id=bad_id):
+                status, _, _ = self.request('GET', f'/drive-api/public/share/{bad_id}')
+                self.assertEqual(status, 404)
+                status, _, _ = self.request('GET', f'/drive-api/public/share/{bad_id}/download')
+                self.assertEqual(status, 404)
+
+        cookie, _, _ = self.login_as(ip='198.51.100.35')
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+        first_id = json.loads(body.decode('utf-8'))['id']
+
+        self.wall_now += 86399.0
+        status, _, _ = self.request('GET', f'/drive-api/public/share/{first_id}')
+        self.assertEqual(status, 200)
+
+        self.wall_now += 2.0
+        status, _, _ = self.request('GET', f'/drive-api/public/share/{first_id}')
+        self.assertEqual(status, 404)
+        status, _, _ = self.request('GET', f'/drive-api/public/share/{first_id}/download')
+        self.assertEqual(status, 404)
+
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+        second_id = json.loads(body.decode('utf-8'))['id']
+        persisted = json.loads(self.shares_path.read_text(encoding='utf-8'))
+        self.assertNotIn(first_id, persisted)
+        self.assertIn(second_id, persisted)
+
+    def test_admin_endpoints_reject_non_admin_with_403(self):
+        user_cookie, _, _ = self.login_as('alice', 'alice-pass', ip='198.51.100.40')
+        for path in [
+            '/drive-api/admin/overview',
+            '/drive-api/admin/users',
+            '/drive-api/admin/shares',
+        ]:
+            with self.subTest(get_path=path):
+                status, _, _ = self.request('GET', path, headers={'Cookie': user_cookie})
+                self.assertEqual(status, 403)
+        for path in [
+            '/drive-api/admin/users',
+            '/drive-api/admin/users/update',
+            '/drive-api/admin/users/password',
+            '/drive-api/admin/users/delete',
+            '/drive-api/admin/shares/revoke',
+        ]:
+            with self.subTest(post_path=path):
+                status, _, _ = self.request(
+                    'POST',
+                    path,
+                    b'{}',
+                    {
+                        'Origin': SERVER.PUBLIC_ORIGIN,
+                        'Content-Type': 'application/json',
+                        'Cookie': user_cookie,
+                    },
+                )
+                self.assertEqual(status, 403)
+
+    def test_admin_overview_stats_openlist_health_and_graceful_degradation(self):
+        admin_cookie, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.41')
+        self.login_as('alice', 'alice-pass', ip='198.51.100.42')
+        # Create one active share.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': admin_cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+
+        status, _, body = self.request(
+            'GET',
+            '/drive-api/admin/overview',
+            headers={'Cookie': admin_cookie},
+        )
+        self.assertEqual(status, 200, body)
+        ov = json.loads(body.decode('utf-8'))
+        self.assertEqual(ov['users'], {'total': 3, 'enabled': 2, 'admins': 1})
+        self.assertEqual(ov['sessions'], {'active': 2})
+        self.assertEqual(ov['shares'], {'active': 1})
+        self.assertEqual(
+            ov['openlist'],
+            {
+                'ok': True,
+                'subpath': '/admin',
+                'storages': [{'mountPath': '/139', 'driver': '139Yun', 'status': 'work'}],
+            },
+        )
+        self.assertEqual(ov['system']['uptimeSeconds'], 100)
+        self.assertEqual(ov['system']['shareTtlSeconds'], 86400)
+        self.assertEqual(ov['system']['maxUploadBytes'], SERVER.MAX_UPLOAD_BYTES)
+
+        # OpenList failures degrade gracefully without failing overview.
+        self.openlist_state.ping_status = 500
+        self.openlist_state.storages_status = 500
+        status, _, body = self.request(
+            'GET',
+            '/drive-api/admin/overview',
+            headers={'Cookie': admin_cookie},
+        )
+        self.assertEqual(status, 200)
+        ov2 = json.loads(body.decode('utf-8'))
+        self.assertFalse(ov2['openlist']['ok'])
+        self.assertEqual(ov2['openlist']['storages'], [])
+
+    def test_admin_users_crud_guards_and_never_leaks_password_hash(self):
+        admin_cookie, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.50')
+        admin_cookie_2, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.51')
+        alice_cookie, _, _ = self.login_as('alice', 'alice-pass', ip='198.51.100.52')
+        admin_headers = {
+            'Origin': SERVER.PUBLIC_ORIGIN,
+            'Content-Type': 'application/json',
+            'Cookie': admin_cookie,
+        }
+
+        # List users: admins first, never leaks passwordHash.
+        status, _, body = self.request(
+            'GET',
+            '/drive-api/admin/users',
+            headers={'Cookie': admin_cookie},
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(b'passwordHash', body)
+        listed = json.loads(body.decode('utf-8'))['users']
+        self.assertEqual([u['username'] for u in listed], ['admin', 'alice', 'disabled_u'])
+
+        # Create user: happy path.
+        status, _, body = self.request(
+            'POST',
+            '/drive-api/admin/users',
+            json.dumps(
+                {
+                    'username': 'bob_01',
+                    'displayName': 'Bob',
+                    'password': 'bob-password',
+                    'role': 'user',
+                    'root': '/139/bob',
+                    'hidden': ['私密'],
+                    'permissions': {'delete': False, 'share': False},
+                }
+            ).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 201, body)
+        self.assertNotIn(b'passwordHash', body)
+        created = json.loads(body.decode('utf-8'))['user']
+        self.assertEqual(created['username'], 'bob_01')
+        self.assertEqual(created['root'], '/139/bob')
+        self.assertEqual(created['hidden'], ['私密'])
+        self.assertFalse(created['permissions']['delete'])
+        self.assertTrue(created['permissions']['download'])
+
+        # New user can log in immediately.
+        bob_cookie, _, _ = self.login_as('bob_01', 'bob-password', ip='198.51.100.53')
+        self.assertTrue(bob_cookie)
+
+        # Duplicate username -> 409; invalid fields & reserved redirect key -> 400.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users',
+            json.dumps({'username': 'bob_01', 'password': 'another-password'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 409)
+
+        for bad_create in [
+            {'username': 'openlist', 'password': 'good-password'},
+            {'username': 'OPENLIST', 'password': 'good-password'},
+            {'username': 'bad name', 'password': 'good-password'},
+            {'username': 'shortpw', 'password': '123'},
+            {'username': 'badroot', 'password': 'good-password', 'root': '/../etc'},
+            {'username': 'badhid', 'password': 'good-password', 'hidden': ['a/b']},
+            {'username': 'badrole', 'password': 'good-password', 'role': 'superadmin'},
+            {'username': 'badperm', 'password': 'good-password', 'permissions': {'upload': 'yes'}},
+        ]:
+            with self.subTest(bad_create=bad_create):
+                status, _, _ = self.request(
+                    'POST',
+                    '/drive-api/admin/users',
+                    json.dumps(bad_create).encode('utf-8'),
+                    admin_headers,
+                )
+                self.assertEqual(status, 400)
+
+        # Self-disable and self-demote are rejected (400).
+        for self_guard in [
+            {'username': 'admin', 'enabled': False},
+            {'username': 'admin', 'role': 'user'},
+        ]:
+            with self.subTest(self_guard=self_guard):
+                status, _, _ = self.request(
+                    'POST',
+                    '/drive-api/admin/users/update',
+                    json.dumps(self_guard).encode('utf-8'),
+                    admin_headers,
+                )
+                self.assertEqual(status, 400)
+
+        # Resetting alice's password invalidates alice's active session.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/password',
+            json.dumps({'username': 'alice', 'password': 'alice-new-pass'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request('GET', '/drive-api/session', headers={'Cookie': alice_cookie})
+        self.assertEqual(status, 401)
+        self.login_as('alice', 'alice-new-pass', ip='198.51.100.54')
+
+        # Admin resetting own password keeps current session alive, invalidates other session.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/password',
+            json.dumps({'username': 'admin', 'password': 'admin-new-pass'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request('GET', '/drive-api/session', headers={'Cookie': admin_cookie})
+        self.assertEqual(status, 200)
+        status, _, _ = self.request('GET', '/drive-api/session', headers={'Cookie': admin_cookie_2})
+        self.assertEqual(status, 401)
+
+        # Self-delete rejected (400); deleting bob_01 succeeds and purges bob's session.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/delete',
+            json.dumps({'username': 'admin'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 400)
+
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/delete',
+            json.dumps({'username': 'bob_01'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request('GET', '/drive-api/session', headers={'Cookie': bob_cookie})
+        self.assertEqual(status, 401)
+
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/users/delete',
+            json.dumps({'username': 'nonexistent'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 404)
+
+    def test_admin_shares_list_and_revoke(self):
+        admin_cookie, _, _ = self.login_as('admin', 'admin-pass', ip='198.51.100.60')
+        alice_cookie, _, _ = self.login_as('alice', 'alice-pass', ip='198.51.100.61')
+
+        # Create two shares at different timestamps.
+        status, _, body1 = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': alice_cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+        id1 = json.loads(body1.decode('utf-8'))['id']
+
+        self.wall_now += 10.0
+        status, _, body2 = self.request(
+            'POST',
+            '/drive-api/share',
+            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
+            {
+                'Origin': SERVER.PUBLIC_ORIGIN,
+                'Content-Type': 'application/json',
+                'Cookie': admin_cookie,
+            },
+        )
+        self.assertEqual(status, 201)
+        id2 = json.loads(body2.decode('utf-8'))['id']
+
+        # Admin lists shares sorted by createdAt descending.
+        status, _, body = self.request(
+            'GET',
+            '/drive-api/admin/shares',
+            headers={'Cookie': admin_cookie},
+        )
+        self.assertEqual(status, 200)
+        shares = json.loads(body.decode('utf-8'))['shares']
+        self.assertEqual([s['id'] for s in shares], [id2, id1])
+        self.assertEqual(shares[1]['createdBy'], 'alice')
+        self.assertEqual(shares[1]['targetPath'], '/139/docs/report.pdf')
+        self.assertEqual(shares[1]['url'], f'https://drive.hmcl-helper.cn/share/{id1}')
+
+        # Revoke id1 -> public endpoint immediately returns 404.
+        admin_headers = {
+            'Origin': SERVER.PUBLIC_ORIGIN,
+            'Content-Type': 'application/json',
+            'Cookie': admin_cookie,
+        }
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/shares/revoke',
+            json.dumps({'id': id1}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request('GET', f'/drive-api/public/share/{id1}')
+        self.assertEqual(status, 404)
+        status, _, _ = self.request('GET', f'/drive-api/public/share/{id2}')
+        self.assertEqual(status, 200)
+
+        # Revoking already-revoked share returns 404; invalid UUID returns 400.
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/shares/revoke',
+            json.dumps({'id': id1}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(
+            'POST',
+            '/drive-api/admin/shares/revoke',
+            json.dumps({'id': 'bad-id'}).encode('utf-8'),
+            admin_headers,
+        )
+        self.assertEqual(status, 400)
+
     def test_static_hosting_mime_cache_and_traversal_block(self):
         for route in ['/', '/index.html']:
             with self.subTest(route=route):
@@ -903,419 +1925,6 @@ class DriveGatewayTests(unittest.TestCase):
 
         status, _, _ = self.request('GET', '/does-not-exist.txt')
         self.assertEqual(status, 404)
-
-    def test_rename_happy_path_noop_validation_hidden_auth_and_csrf(self):
-        self.write_config(
-            extra_users={
-                'hidden-renamer': {
-                    'name': 'renamer',
-                    'root': '/139',
-                    'hidden': ['AI空间', '手机图片'],
-                }
-            }
-        )
-        cookie, _, _ = self.login_as_user(token='hidden-renamer', ip='198.51.100.31')
-        headers = {
-            'Origin': SERVER.PUBLIC_ORIGIN,
-            'Content-Type': 'application/json',
-            'Cookie': cookie,
-        }
-
-        # Happy path: rename file inside subfolder.
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/rename',
-            json.dumps({'path': '/docs', 'name': 'old.txt', 'newName': 'new.txt'}).encode('utf-8'),
-            headers,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body.decode('utf-8')), {'ok': True})
-        self.assertEqual(self.openlist_state.calls[0]['path'], '/admin/api/fs/rename')
-        self.assertEqual(
-            self.openlist_state.calls[0]['body'],
-            {'path': '/139/docs/old.txt', 'name': 'new.txt'},
-        )
-
-        # Happy path: rename folder at root.
-        self.openlist_state.calls.clear()
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/rename',
-            json.dumps({'path': '/', 'name': '旧目录', 'newName': '新目录'}).encode('utf-8'),
-            headers,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body.decode('utf-8')), {'ok': True})
-        self.assertEqual(
-            self.openlist_state.calls[0]['body'],
-            {'path': '/139/旧目录', 'name': '新目录'},
-        )
-
-        # No-op rename with identical name does not hit OpenList.
-        self.openlist_state.calls.clear()
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/rename',
-            json.dumps({'path': '/docs', 'name': 'same.txt', 'newName': 'same.txt'}).encode(
-                'utf-8'
-            ),
-            headers,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body.decode('utf-8')), {'ok': True})
-        self.assertEqual(self.openlist_state.calls, [])
-
-        # Invalid names and path traversal return 400 without calling OpenList.
-        for bad_payload in [
-            {'path': '/docs', 'name': '../bad', 'newName': 'ok.txt'},
-            {'path': '/docs', 'name': 'ok.txt', 'newName': 'a/b'},
-            {'path': '/docs', 'name': 'ok.txt', 'newName': ''},
-            {'path': '/docs', 'name': 'ok.txt', 'newName': 'bad\x00name'},
-            {'path': '/../other', 'name': 'a.txt', 'newName': 'b.txt'},
-        ]:
-            with self.subTest(bad_payload=bad_payload):
-                status, _, _ = self.request(
-                    'POST',
-                    '/drive-api/rename',
-                    json.dumps(bad_payload).encode('utf-8'),
-                    headers,
-                )
-                self.assertEqual(status, 400)
-        self.assertEqual(self.openlist_state.calls, [])
-
-        # Hidden source, hidden target at root, and inside hidden dir are all blocked (404).
-        for hidden_payload in [
-            {'path': '/', 'name': 'AI空间', 'newName': 'visible'},
-            {'path': '/', 'name': 'AI空间', 'newName': 'AI空间'},
-            {'path': '/', 'name': 'visible', 'newName': '手机图片'},
-            {'path': '/AI空间', 'name': 'secret.txt', 'newName': 'other.txt'},
-        ]:
-            with self.subTest(hidden_payload=hidden_payload):
-                status, _, _ = self.request(
-                    'POST',
-                    '/drive-api/rename',
-                    json.dumps(hidden_payload).encode('utf-8'),
-                    headers,
-                )
-                self.assertEqual(status, 404)
-        self.assertEqual(self.openlist_state.calls, [])
-
-        # Unauthenticated returns 401; wrong Origin returns 403.
-        status, _, _ = self.request(
-            'POST',
-            '/drive-api/rename',
-            b'{"path":"/","name":"a","newName":"b"}',
-            {'Origin': SERVER.PUBLIC_ORIGIN, 'Content-Type': 'application/json'},
-        )
-        self.assertEqual(status, 401)
-
-        status, _, _ = self.request(
-            'POST',
-            '/drive-api/rename',
-            b'{"path":"/","name":"a","newName":"b"}',
-            {
-                'Origin': 'https://evil.example',
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 403)
-
-    def test_share_creation_persistence_auth_csrf_and_hidden(self):
-        self.write_config(
-            extra_users={
-                'hidden-sharer': {
-                    'name': 'sharer',
-                    'root': '/139',
-                    'hidden': ['AI空间'],
-                }
-            }
-        )
-        cookie, _, _ = self.login_as_user(token='hidden-sharer', ip='198.51.100.32')
-        headers = {
-            'Origin': SERVER.PUBLIC_ORIGIN,
-            'Content-Type': 'application/json',
-            'Cookie': cookie,
-        }
-
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/share',
-            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
-            headers,
-        )
-        self.assertEqual(status, 201, body)
-        result = json.loads(body.decode('utf-8'))
-        share_id = result['id']
-        self.assertRegex(share_id, SERVER.UUID_RE)
-        self.assertEqual(result['url'], f'https://drive.hmcl-helper.cn/share/{share_id}')
-        self.assertEqual(result['expiresAt'], int(self.wall_now) + 86400)
-
-        # Verify persistence and absence of secrets in shares.json.
-        raw_disk = self.shares_path.read_text(encoding='utf-8')
-        self.assertNotIn(self.openlist_state.expected_token, raw_disk)
-        self.assertNotIn('hidden-sharer', raw_disk)
-        stored = json.loads(raw_disk)[share_id]
-        self.assertEqual(stored['targetPath'], '/139/docs/report.pdf')
-        self.assertEqual(stored['name'], 'report.pdf')
-        self.assertFalse(stored['isDir'])
-        self.assertEqual(stored['createdBy'], 'sharer')
-        self.assertEqual(stored['createdAt'], int(self.wall_now))
-        self.assertEqual(stored['expiresAt'], int(self.wall_now) + 86400)
-
-        # Hidden entries cannot be shared.
-        self.openlist_state.calls.clear()
-        for hidden_payload in [
-            {'path': '/', 'name': 'AI空间'},
-            {'path': '/AI空间', 'name': 'secret.pdf'},
-        ]:
-            with self.subTest(hidden_payload=hidden_payload):
-                status, _, _ = self.request(
-                    'POST',
-                    '/drive-api/share',
-                    json.dumps(hidden_payload).encode('utf-8'),
-                    headers,
-                )
-                self.assertEqual(status, 404)
-        self.assertEqual(self.openlist_state.calls, [])
-
-        # Auth and CSRF enforced.
-        status, _, _ = self.request(
-            'POST',
-            '/drive-api/share',
-            b'{"path":"/","name":"report.pdf"}',
-            {'Origin': SERVER.PUBLIC_ORIGIN, 'Content-Type': 'application/json'},
-        )
-        self.assertEqual(status, 401)
-        status, _, _ = self.request(
-            'POST',
-            '/drive-api/share',
-            b'{"path":"/","name":"report.pdf"}',
-            {
-                'Origin': 'https://evil.example',
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 403)
-
-    def test_public_share_file_page_info_and_download(self):
-        cookie, _, _ = self.login_as_user(ip='198.51.100.33')
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/share',
-            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
-            {
-                'Origin': SERVER.PUBLIC_ORIGIN,
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 201)
-        share = json.loads(body.decode('utf-8'))
-        share_id = share['id']
-
-        # Share SPA page serves index.html with no-store for single-segment routes.
-        for page_route in [f'/share/{share_id}', f'/share/{share_id}/']:
-            with self.subTest(page_route=page_route):
-                status, hdrs, page_body = self.request('GET', page_route)
-                self.assertEqual(status, 200)
-                self.assertIn(b'<h1>Drive</h1>', page_body)
-                self.assertEqual(hdrs['content-type'], 'text/html; charset=utf-8')
-                self.assertEqual(hdrs['cache-control'], 'no-store')
-
-        for bad_page, expected_status in [
-            ('/share/..', 400),
-            ('/share/%2e%2e', 400),
-            ('/share/a\\b', 400),
-            ('/share/a%00b', 400),
-            ('/share/a/b', 404),
-            ('/share/', 404),
-        ]:
-            with self.subTest(bad_page=bad_page):
-                status, _, _ = self.request('GET', bad_page)
-                self.assertEqual(status, expected_status)
-
-        # Public file share info works without session cookie and hides internal metadata.
-        status, _, info_body = self.request('GET', f'/drive-api/public/share/{share_id}')
-        self.assertEqual(status, 200, info_body)
-        info = json.loads(info_body.decode('utf-8'))
-        self.assertEqual(
-            info,
-            {
-                'id': share_id,
-                'name': 'report.pdf',
-                'isDir': False,
-                'size': 4096,
-                'modified': '2026-12-04T00:00:00Z',
-                'expiresAt': share['expiresAt'],
-            },
-        )
-        self.assertNotIn('targetPath', info)
-        self.assertNotIn('createdBy', info)
-
-        # Public file download returns 302 redirect to CDN raw_url without session cookie.
-        status, dl_headers, dl_body = self.request(
-            'GET',
-            f'/drive-api/public/share/{share_id}/download',
-        )
-        self.assertEqual(status, 302)
-        self.assertEqual(dl_body, b'')
-        self.assertEqual(
-            dl_headers['location'],
-            'https://cdn.example.com/signed/report.pdf?sig=abc',
-        )
-        self.assertEqual(dl_headers['cache-control'], 'no-store')
-        self.assertEqual(dl_headers['referrer-policy'], 'no-referrer')
-
-    def test_public_share_folder_listing_jail_and_download(self):
-        self.openlist_state.get_by_path['/139/docs/shared-dir'] = {
-            'code': 200,
-            'message': 'success',
-            'data': {'name': 'shared-dir', 'is_dir': True, 'size': 0, 'modified': ''},
-        }
-        self.openlist_state.get_by_path['/139/docs/shared-dir/sub/a.txt'] = {
-            'code': 200,
-            'message': 'success',
-            'data': {
-                'name': 'a.txt',
-                'is_dir': False,
-                'size': 55,
-                'modified': '2026-12-04T01:00:00Z',
-                'raw_url': 'https://cdn.example.com/signed/a.txt',
-            },
-        }
-        cookie, _, _ = self.login_as_user(ip='198.51.100.34')
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/share',
-            json.dumps({'path': '/docs', 'name': 'shared-dir'}).encode('utf-8'),
-            {
-                'Origin': SERVER.PUBLIC_ORIGIN,
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 201)
-        share = json.loads(body.decode('utf-8'))
-        share_id = share['id']
-
-        # Public folder listing inside shared folder works without cookie.
-        self.openlist_state.calls.clear()
-        self.openlist_state.list_items = [
-            {'name': 'b.txt', 'is_dir': False, 'size': 20, 'modified': '2026-12-04T00:00:00Z'},
-            {'name': 'inner', 'is_dir': True, 'size': 0, 'modified': '2026-12-04T00:00:00Z'},
-            {'name': 'a.txt', 'is_dir': False, 'size': 55, 'modified': '2026-12-04T01:00:00Z'},
-        ]
-        status, _, list_body = self.request(
-            'GET',
-            f'/drive-api/public/share/{share_id}?path=/sub&refresh=1',
-        )
-        self.assertEqual(status, 200, list_body)
-        data = json.loads(list_body.decode('utf-8'))
-        self.assertEqual(data['id'], share_id)
-        self.assertEqual(data['name'], 'shared-dir')
-        self.assertTrue(data['isDir'])
-        self.assertEqual(data['path'], '/sub')
-        self.assertEqual([item['name'] for item in data['items']], ['inner', 'a.txt', 'b.txt'])
-        self.assertEqual(data['expiresAt'], share['expiresAt'])
-        self.assertNotIn('targetPath', data)
-        self.assertNotIn('createdBy', data)
-        self.assertEqual(
-            self.openlist_state.calls[0]['body'],
-            {'path': '/139/docs/shared-dir/sub', 'refresh': True, 'page': 1, 'per_page': 0},
-        )
-
-        # Path traversal outside shared folder is blocked with 400 before OpenList.
-        self.openlist_state.calls.clear()
-        status, _, _ = self.request(
-            'GET',
-            f'/drive-api/public/share/{share_id}?path=/../secret',
-        )
-        self.assertEqual(status, 400)
-        status, _, _ = self.request(
-            'GET',
-            f'/drive-api/public/share/{share_id}/download?path=/../secret.txt',
-        )
-        self.assertEqual(status, 400)
-        self.assertEqual(self.openlist_state.calls, [])
-
-        # Downloading a file inside the shared folder returns 302.
-        status, dl_headers, _ = self.request(
-            'GET',
-            f'/drive-api/public/share/{share_id}/download?path=/sub/a.txt',
-        )
-        self.assertEqual(status, 302)
-        self.assertEqual(dl_headers['location'], 'https://cdn.example.com/signed/a.txt')
-        self.assertEqual(
-            self.openlist_state.calls[0]['body'],
-            {'path': '/139/docs/shared-dir/sub/a.txt'},
-        )
-
-        # Downloading the shared folder root returns 400.
-        for root_dl in [
-            f'/drive-api/public/share/{share_id}/download',
-            f'/drive-api/public/share/{share_id}/download?path=/',
-        ]:
-            with self.subTest(root_dl=root_dl):
-                status, _, _ = self.request('GET', root_dl)
-                self.assertEqual(status, 400)
-
-    def test_public_share_expiration_pruning_and_invalid_uuids(self):
-        # Unknown or malformed UUIDs return 404.
-        for bad_id in [
-            '00000000-0000-4000-8000-000000000000',
-            'not-a-uuid',
-            '550E8400-E29B-41D4-A716-446655440000',
-        ]:
-            with self.subTest(bad_id=bad_id):
-                status, _, _ = self.request('GET', f'/drive-api/public/share/{bad_id}')
-                self.assertEqual(status, 404)
-                status, _, _ = self.request('GET', f'/drive-api/public/share/{bad_id}/download')
-                self.assertEqual(status, 404)
-
-        # Create share, verify active before 24h, expired after 24h.
-        cookie, _, _ = self.login_as_user(ip='198.51.100.35')
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/share',
-            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
-            {
-                'Origin': SERVER.PUBLIC_ORIGIN,
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 201)
-        first_id = json.loads(body.decode('utf-8'))['id']
-
-        self.wall_now += 86399.0
-        status, _, _ = self.request('GET', f'/drive-api/public/share/{first_id}')
-        self.assertEqual(status, 200)
-
-        # Advance past 86400s TTL -> both info and download return 404.
-        self.wall_now += 2.0
-        status, _, _ = self.request('GET', f'/drive-api/public/share/{first_id}')
-        self.assertEqual(status, 404)
-        status, _, _ = self.request('GET', f'/drive-api/public/share/{first_id}/download')
-        self.assertEqual(status, 404)
-
-        # Creating a subsequent share prunes the expired share from shares.json.
-        status, _, body = self.request(
-            'POST',
-            '/drive-api/share',
-            json.dumps({'path': '/docs', 'name': 'report.pdf'}).encode('utf-8'),
-            {
-                'Origin': SERVER.PUBLIC_ORIGIN,
-                'Content-Type': 'application/json',
-                'Cookie': cookie,
-            },
-        )
-        self.assertEqual(status, 201)
-        second_id = json.loads(body.decode('utf-8'))['id']
-        persisted = json.loads(self.shares_path.read_text(encoding='utf-8'))
-        self.assertNotIn(first_id, persisted)
-        self.assertIn(second_id, persisted)
 
 
 class DeploymentAssetTests(unittest.TestCase):

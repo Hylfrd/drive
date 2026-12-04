@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Authenticated personal cloud drive gateway backed by OpenList."""
+import base64
+import hashlib
 import http.client
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +23,7 @@ PORT = int(os.environ.get('PORT', '18082'))
 PUBLIC_ORIGIN = os.environ.get('PUBLIC_ORIGIN', 'https://drive.hmcl-helper.cn').rstrip('/')
 DRIVE_CONFIG = Path(os.environ.get('DRIVE_CONFIG', '/etc/hmcl-drive-web/credentials.json'))
 STATIC_DIR = Path(os.environ.get('STATIC_DIR', '/opt/hmcl-drive-web/dist'))
+USERS_FILE = Path(os.environ.get('USERS_FILE', '/var/lib/hmcl-drive-web/users.json'))
 SHARES_FILE = Path(os.environ.get('SHARES_FILE', '/var/lib/hmcl-drive-web/shares.json'))
 
 COOKIE_NAME = '__Secure-drive-session'
@@ -28,21 +31,28 @@ SESSION_TTL = 7200
 MAX_SESSIONS = 256
 SHARE_TTL = 24 * 60 * 60
 MAX_SHARES = 10000
+PBKDF2_ITERATIONS = 260000
 LOGIN_MIN_INTERVAL = 3.0
 LOGIN_MAX_FAILS = 5
 LOGIN_LOCK_SECONDS = 300.0
 ATTEMPT_TTL = 600.0
 MAX_JSON_BODY = 65536
 MAX_DELETE_NAMES = 100
+MAX_HIDDEN_ITEMS = 200
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024
 UPLOAD_CHUNK_SIZE = 65536
 UPLOAD_CLIENT_TIMEOUT = 300
 UPLOAD_UPSTREAM_TIMEOUT = 7200
 API_UPSTREAM_TIMEOUT = 30
+HEALTH_UPSTREAM_TIMEOUT = 5
+
+PERMISSION_KEYS = ('download', 'upload', 'mkdir', 'rename', 'delete', 'share')
+USERNAME_RE = re.compile(r'^[A-Za-z0-9_.-]{1,32}$')
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 
 CLOCK = time.monotonic
 WALL_CLOCK = time.time
-UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+SERVER_START_TIME = time.monotonic()
 SESSIONS = {}
 ATTEMPTS = {}
 STATE_LOCK = threading.Lock()
@@ -76,6 +86,37 @@ class Problem(Exception):
         self.message = message
 
 
+def hash_password(plain):
+    """Hash a plaintext password using PBKDF2-HMAC-SHA256 with a 16-byte random salt."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac('sha256', plain.encode('utf-8'), salt, PBKDF2_ITERATIONS)
+    salt_b64 = base64.b64encode(salt).decode('ascii')
+    hash_b64 = base64.b64encode(digest).decode('ascii')
+    return f'pbkdf2_sha256${PBKDF2_ITERATIONS}${salt_b64}${hash_b64}'
+
+
+def verify_password(plain, stored_hash):
+    """Verify a plaintext password against a stored PBKDF2-HMAC-SHA256 hash."""
+    if not isinstance(plain, str) or not isinstance(stored_hash, str):
+        return False
+    parts = stored_hash.split('$')
+    if len(parts) != 4 or parts[0] != 'pbkdf2_sha256' or not parts[1].isdigit():
+        return False
+    iterations = int(parts[1])
+    if not 1 <= iterations <= 5_000_000:
+        return False
+    try:
+        salt = base64.b64decode(parts[2].encode('ascii'), validate=True)
+        expected = base64.b64decode(parts[3].encode('ascii'), validate=True)
+    except (ValueError, UnicodeError):
+        return False
+    actual = hashlib.pbkdf2_hmac('sha256', plain.encode('utf-8'), salt, iterations)
+    return secrets.compare_digest(actual, expected)
+
+
+DUMMY_PASSWORD_HASH = hash_password('dummy-password-for-constant-time-login')
+
+
 def _has_control_char(value):
     return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
 
@@ -91,17 +132,17 @@ def validate_entry_name(name):
     return name
 
 
-def _normalize_root(root):
+def _normalize_root(root, error_status=500):
     if not isinstance(root, str) or not root.startswith('/'):
-        raise Problem(500, '用户目录配置无效。')
+        raise Problem(error_status, '用户目录配置无效。')
     if '\\' in root or _has_control_char(root):
-        raise Problem(500, '用户目录配置无效。')
+        raise Problem(error_status, '用户目录配置无效。')
     segments = []
     for seg in root.split('/'):
         if not seg:
             continue
         if seg in ('.', '..'):
-            raise Problem(500, '用户目录配置无效。')
+            raise Problem(error_status, '用户目录配置无效。')
         segments.append(seg)
     return '/' if not segments else '/' + '/'.join(segments)
 
@@ -157,6 +198,67 @@ def _normalize_hidden(raw_hidden):
     return frozenset(names)
 
 
+def _validate_hidden_list(raw_hidden):
+    if raw_hidden is None:
+        return []
+    if not isinstance(raw_hidden, list) or len(raw_hidden) > MAX_HIDDEN_ITEMS:
+        raise Problem(400, '隐藏目录列表格式无效。')
+    result = []
+    seen = set()
+    for item in raw_hidden:
+        name = validate_entry_name(item)
+        if name not in seen:
+            seen.add(name)
+            result.append(name)
+    return result
+
+
+def _normalize_permissions(raw_perms, base=None, strict=False):
+    defaults = (
+        {key: bool(base.get(key, True)) for key in PERMISSION_KEYS}
+        if isinstance(base, dict)
+        else {key: True for key in PERMISSION_KEYS}
+    )
+    if raw_perms is None:
+        return defaults
+    if not isinstance(raw_perms, dict):
+        if strict:
+            raise Problem(400, '权限配置格式无效。')
+        return defaults
+    if strict:
+        for key, value in raw_perms.items():
+            if key not in PERMISSION_KEYS or not isinstance(value, bool):
+                raise Problem(400, '权限项无效。')
+    result = dict(defaults)
+    for key in PERMISSION_KEYS:
+        if key in raw_perms:
+            result[key] = bool(raw_perms[key])
+    return result
+
+
+def _validate_password_input(password):
+    if (
+        not isinstance(password, str)
+        or not 4 <= len(password) <= 128
+        or _has_control_char(password)
+    ):
+        raise Problem(400, '密码长度需为 4–128 位且不能包含控制字符。')
+    return password
+
+
+def _validate_display_name(raw_value, fallback):
+    if raw_value is None:
+        return fallback
+    if not isinstance(raw_value, str) or _has_control_char(raw_value):
+        raise Problem(400, '显示名称无效。')
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return fallback
+    if len(cleaned) > 64:
+        raise Problem(400, '显示名称不能超过 64 个字符。')
+    return cleaned
+
+
 def _check_not_hidden(session, clean_rel):
     hidden = session.get('hidden')
     if not hidden or clean_rel == '/':
@@ -164,6 +266,16 @@ def _check_not_hidden(session, clean_rel):
     first_segment = clean_rel.split('/', 2)[1]
     if first_segment in hidden:
         raise Problem(404, '目标文件或文件夹不存在。')
+
+
+def _require_permission(session, key):
+    if not session['permissions'].get(key, False):
+        raise Problem(403, '当前账号没有执行此操作的权限。')
+
+
+def _require_admin(session):
+    if session.get('role') != 'admin':
+        raise Problem(403, '需要管理员权限。')
 
 
 def _build_cookie(value, max_age):
@@ -177,6 +289,28 @@ def _build_cookie(value, max_age):
     parts.append('SameSite=Strict')
     parts.append(f'Max-Age={max_age}')
     return '; '.join(parts)
+
+
+def _save_json_atomic(path, payload, error_message):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f'.{path.name}.{secrets.token_hex(8)}.tmp'
+    try:
+        with open(
+            tmp,
+            'w',
+            encoding='utf-8',
+            opener=lambda file_path, flags: os.open(file_path, flags, 0o600),
+        ) as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise Problem(500, error_message) from None
 
 
 def _load_config():
@@ -207,6 +341,96 @@ def _openlist_context_from_config(config=None):
     }
 
 
+def _seed_users_from_config_locked():
+    try:
+        config = _load_config()
+    except Problem:
+        return {}
+    raw_seed = config.get('seedUsers')
+    if not isinstance(raw_seed, dict) or not raw_seed:
+        return {}
+    now_epoch = int(WALL_CLOCK())
+    seeded = {}
+    for uname, info in raw_seed.items():
+        if not isinstance(uname, str) or not USERNAME_RE.fullmatch(uname):
+            continue
+        if not isinstance(info, dict):
+            continue
+        pw_hash = info.get('passwordHash')
+        if not isinstance(pw_hash, str) or not pw_hash.startswith('pbkdf2_sha256$'):
+            plain = info.get('password')
+            if not isinstance(plain, str) or not plain:
+                continue
+            pw_hash = hash_password(plain)
+        try:
+            root = _normalize_root(info.get('root', '/'))
+        except Problem:
+            continue
+        raw_hidden = info.get('hidden')
+        hidden = (
+            [
+                str(item).strip('/')
+                for item in raw_hidden
+                if isinstance(item, str) and item.strip('/')
+            ]
+            if isinstance(raw_hidden, list)
+            else []
+        )
+        seeded[uname] = {
+            'displayName': str(info.get('displayName') or uname).strip() or uname,
+            'passwordHash': pw_hash,
+            'role': 'admin' if info.get('role') == 'admin' else 'user',
+            'enabled': bool(info.get('enabled', True)),
+            'root': root,
+            'hidden': hidden,
+            'permissions': _normalize_permissions(info.get('permissions')),
+            'createdAt': now_epoch,
+            'updatedAt': now_epoch,
+            'lastLoginAt': None,
+        }
+    if seeded:
+        _save_json_atomic(USERS_FILE, seeded, '初始化用户数据失败。')
+    return seeded
+
+
+def _load_users_locked():
+    if not USERS_FILE.exists():
+        return _seed_users_from_config_locked()
+    try:
+        raw = json.loads(USERS_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise Problem(500, '用户数据读取失败。') from None
+    if not isinstance(raw, dict):
+        raise Problem(500, '用户数据格式无效。')
+    users = {}
+    for uname, entry in raw.items():
+        if isinstance(uname, str) and isinstance(entry, dict):
+            users[uname] = entry
+    return users
+
+
+def _sanitize_user(username, record):
+    raw_hidden = record.get('hidden')
+    hidden_list = (
+        [str(item) for item in raw_hidden if isinstance(item, str)]
+        if isinstance(raw_hidden, list)
+        else []
+    )
+    last_login = record.get('lastLoginAt')
+    return {
+        'username': username,
+        'displayName': str(record.get('displayName') or username),
+        'role': 'admin' if record.get('role') == 'admin' else 'user',
+        'enabled': bool(record.get('enabled', True)),
+        'root': _normalize_root(record.get('root', '/')),
+        'hidden': hidden_list,
+        'permissions': _normalize_permissions(record.get('permissions')),
+        'createdAt': int(record.get('createdAt') or 0),
+        'updatedAt': int(record.get('updatedAt') or 0),
+        'lastLoginAt': int(last_login) if isinstance(last_login, (int, float)) else None,
+    }
+
+
 def _load_active_shares_locked(now_epoch):
     if not SHARES_FILE.exists():
         return {}
@@ -228,28 +452,6 @@ def _load_active_shares_locked(now_epoch):
     return active
 
 
-def _save_shares_locked(shares):
-    SHARES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SHARES_FILE.parent / f'.{SHARES_FILE.name}.{secrets.token_hex(8)}.tmp'
-    try:
-        with open(
-            tmp,
-            'w',
-            encoding='utf-8',
-            opener=lambda path, flags: os.open(path, flags, 0o600),
-        ) as stream:
-            json.dump(shares, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, SHARES_FILE)
-    except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise Problem(500, '保存分享记录失败。') from None
-
-
 def _create_share(target_full, name, is_dir, username):
     now_epoch = int(WALL_CLOCK())
     expires_at = now_epoch + SHARE_TTL
@@ -267,7 +469,7 @@ def _create_share(target_full, name, is_dir, username):
         if len(shares) >= MAX_SHARES:
             raise Problem(503, '当前有效分享过多，请稍后重试。')
         shares[share_id] = record
-        _save_shares_locked(shares)
+        _save_json_atomic(SHARES_FILE, shares, '保存分享记录失败。')
     return share_id, expires_at
 
 
@@ -346,12 +548,66 @@ def _openlist_json(session, endpoint, body):
             raw = response.read(4 * 1024 * 1024)
         payload = json.loads(raw.decode('utf-8'))
     except HTTPError as error:
-        if error.code in (401, 403):
+        code = error.code
+        error.close()
+        if code in (401, 403):
             raise Problem(502, '存储服务鉴权失败，请联系管理员。') from None
         raise Problem(502, '存储服务暂时不可用，请稍后重试。') from None
     except (URLError, TimeoutError, OSError, ValueError):
         raise Problem(502, '无法连接存储服务，请稍后重试。') from None
     return _check_openlist_payload(payload)
+
+
+def _check_openlist_health(upstream):
+    base = upstream['openlist_url'].rstrip('/') + upstream['openlist_subpath']
+    ping_ok = False
+    try:
+        req = Request(f'{base}/ping', method='GET')
+        with urlopen(req, timeout=HEALTH_UPSTREAM_TIMEOUT) as resp:
+            body = resp.read(256).decode('utf-8', errors='replace').strip().lower()
+            ping_ok = resp.status == 200 and body == 'pong'
+    except HTTPError as error:
+        error.close()
+        ping_ok = False
+    except (URLError, TimeoutError, OSError):
+        ping_ok = False
+
+    storages = []
+    try:
+        req = Request(
+            f'{base}/api/admin/storage/list',
+            headers={'Authorization': upstream['openlist_token']},
+            method='GET',
+        )
+        with urlopen(req, timeout=HEALTH_UPSTREAM_TIMEOUT) as resp:
+            payload = json.loads(resp.read(1024 * 1024).decode('utf-8'))
+        if isinstance(payload, dict) and payload.get('code') == 200:
+            data = payload.get('data')
+            entries = (
+                data.get('content')
+                if isinstance(data, dict)
+                else (data if isinstance(data, list) else [])
+            )
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    storages.append(
+                        {
+                            'mountPath': str(
+                                entry.get('mount_path') or entry.get('mountPath') or ''
+                            ),
+                            'driver': str(entry.get('driver') or ''),
+                            'status': str(entry.get('status') or ''),
+                        }
+                    )
+    except HTTPError as error:
+        error.close()
+        storages = []
+    except (URLError, TimeoutError, OSError, ValueError):
+        storages = []
+
+    return ping_ok, storages
 
 
 def _validate_download_url(raw_url):
@@ -455,12 +711,31 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem(401, '请先登录。')
         now = CLOCK()
         with STATE_LOCK:
-            session = SESSIONS.get(token)
-            if not session or session['expires'] < now:
+            sess = SESSIONS.get(token)
+            if not sess or sess['expires'] < now:
                 SESSIONS.pop(token, None)
                 raise Problem(401, '登录已过期，请重新登录。')
-            session['expires'] = now + SESSION_TTL
-            snapshot = dict(session)
+            username = sess['username']
+            users = _load_users_locked()
+            record = users.get(username)
+            if not isinstance(record, dict) or not record.get('enabled', True):
+                SESSIONS.pop(token, None)
+                raise Problem(401, '登录状态已失效，请重新登录。')
+            sess['expires'] = now + SESSION_TTL
+            user_copy = dict(record)
+
+        upstream = _openlist_context_from_config()
+        snapshot = {
+            'username': username,
+            'displayName': str(user_copy.get('displayName') or username),
+            'role': 'admin' if user_copy.get('role') == 'admin' else 'user',
+            'root': _normalize_root(user_copy.get('root', '/')),
+            'hidden': _normalize_hidden(user_copy.get('hidden')),
+            'permissions': _normalize_permissions(user_copy.get('permissions')),
+            'openlist_url': upstream['openlist_url'],
+            'openlist_subpath': upstream['openlist_subpath'],
+            'openlist_token': upstream['openlist_token'],
+        }
         return token, snapshot
 
     def _read_json_body(self):
@@ -508,10 +783,24 @@ class Handler(BaseHTTPRequestHandler):
         if send_body and self.command != 'HEAD' and body:
             self.wfile.write(body)
 
+    def _send_redirect(self, raw_url):
+        self.send_response(302)
+        self.send_header('Location', raw_url)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def _handle_login(self, data):
-        supplied = data.get('token')
-        if not isinstance(supplied, str) or not 1 <= len(supplied) <= 1024:
-            raise Problem(400, '请输入访问密码。')
+        raw_username = data.get('username')
+        raw_password = data.get('password', '')
+        if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+            raise Problem(400, '请输入账号和密码。')
+        username = raw_username.strip()
+        if not 1 <= len(username) <= 64 or len(raw_password) > 1024:
+            raise Problem(400, '请输入账号和密码。')
 
         address = self._client_ip()
         now = CLOCK()
@@ -541,64 +830,83 @@ class Handler(BaseHTTPRequestHandler):
 
         config = _load_config()
         openlist_subpath = _normalize_subpath(config.get('openlistSubpath', '/admin'))
-        admin_token = config.get('adminToken', 'admin')
-        if isinstance(admin_token, str) and admin_token:
-            if secrets.compare_digest(supplied, admin_token):
-                with STATE_LOCK:
-                    attempt['fails'] = 0
-                    attempt['until'] = 0.0
-                self._send(200, {'redirect': openlist_subpath or '/admin'})
-                return
+        redirect_key = str(config.get('openlistRedirectKey') or 'openlist')
+        if (
+            redirect_key
+            and secrets.compare_digest(username, redirect_key)
+            and (raw_password == '' or secrets.compare_digest(raw_password, redirect_key))
+        ):
+            with STATE_LOCK:
+                attempt['fails'] = 0
+                attempt['until'] = 0.0
+            self._send(200, {'redirect': openlist_subpath or '/admin'})
+            return
 
-        users = config.get('users')
-        matched_user = None
-        if isinstance(users, dict):
-            for key, info in users.items():
-                if isinstance(key, str) and isinstance(info, dict):
-                    if secrets.compare_digest(supplied, key):
-                        matched_user = info
+        if not raw_password:
+            raise Problem(400, '请输入账号和密码。')
 
-        if matched_user is None:
+        with STATE_LOCK:
+            users = _load_users_locked()
+            matched_name = None
+            matched_record = None
+            for key, rec in users.items():
+                if secrets.compare_digest(username, key):
+                    matched_name = key
+                    matched_record = dict(rec)
+
+        stored_hash = matched_record.get('passwordHash') if matched_record is not None else None
+        if isinstance(stored_hash, str):
+            password_ok = verify_password(raw_password, stored_hash)
+        else:
+            verify_password(raw_password, DUMMY_PASSWORD_HASH)
+            password_ok = False
+
+        if matched_record is None or not password_ok:
             with STATE_LOCK:
                 attempt['fails'] += 1
                 if attempt['fails'] >= LOGIN_MAX_FAILS:
                     attempt['until'] = now + LOGIN_LOCK_SECONDS
                     raise Problem(
                         429,
-                        f'密码错误次数过多，请在 {int(LOGIN_LOCK_SECONDS)} 秒后重试。',
+                        f'登录失败次数过多，请在 {int(LOGIN_LOCK_SECONDS)} 秒后重试。',
                     )
-            raise Problem(401, '访问密码不正确，请重新输入。')
+            raise Problem(401, '账号或密码不正确。')
 
-        upstream = _openlist_context_from_config(config)
-        clean_root = _normalize_root(matched_user.get('root'))
-        hidden = _normalize_hidden(matched_user.get('hidden'))
-        username = str(matched_user.get('name') or '').strip()
-        if not username:
-            raise Problem(500, '用户配置不完整。')
+        if not matched_record.get('enabled', True):
+            with STATE_LOCK:
+                attempt['fails'] = 0
+                attempt['until'] = 0.0
+            raise Problem(403, '该账号已被停用，请联系管理员。')
 
+        _openlist_context_from_config(config)
+        now_epoch = int(WALL_CLOCK())
         session_token = secrets.token_urlsafe(32)
-        session = {
-            'username': username,
-            'root': clean_root,
-            'hidden': hidden,
-            'openlist_url': upstream['openlist_url'],
-            'openlist_subpath': upstream['openlist_subpath'],
-            'openlist_token': upstream['openlist_token'],
-            'expires': now + SESSION_TTL,
-        }
         with STATE_LOCK:
+            users = _load_users_locked()
+            live_record = users.get(matched_name)
+            if not isinstance(live_record, dict) or not live_record.get('enabled', True):
+                raise Problem(403, '该账号已被停用，请联系管理员。')
+            live_record['lastLoginAt'] = now_epoch
+            _save_json_atomic(USERS_FILE, users, '更新登录记录失败。')
+            sanitized = _sanitize_user(matched_name, live_record)
+
             stale = [key for key, value in SESSIONS.items() if value['expires'] < now]
             for key in stale:
                 SESSIONS.pop(key, None)
             if len(SESSIONS) >= MAX_SESSIONS:
                 raise Problem(503, '当前会话过多，请稍后重试。')
-            SESSIONS[session_token] = session
+            SESSIONS[session_token] = {'username': matched_name, 'expires': now + SESSION_TTL}
             attempt['fails'] = 0
             attempt['until'] = 0.0
 
         self._send(
             200,
-            {'username': username},
+            {
+                'username': sanitized['username'],
+                'displayName': sanitized['displayName'],
+                'role': sanitized['role'],
+                'permissions': sanitized['permissions'],
+            },
             headers={'Set-Cookie': _build_cookie(session_token, SESSION_TTL)},
         )
 
@@ -618,16 +926,6 @@ class Handler(BaseHTTPRequestHandler):
             headers={'Set-Cookie': _build_cookie('', 0)},
         )
 
-    def _send_redirect(self, raw_url):
-        self.send_response(302)
-        self.send_header('Location', raw_url)
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('X-Frame-Options', 'DENY')
-        self.send_header('Content-Length', '0')
-        self.end_headers()
-
     def _handle_list(self, session, query):
         raw_path = query.get('path', ['/'])[0]
         refresh = _parse_refresh_param(query)
@@ -643,6 +941,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {'path': clean_rel, 'items': items})
 
     def _handle_download(self, session, query):
+        _require_permission(session, 'download')
         raw_path = query.get('path', [''])[0]
         clean_rel, full_path = resolve_user_path(session['root'], raw_path)
         if clean_rel == '/':
@@ -656,6 +955,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_redirect(_validate_download_url(data.get('raw_url')))
 
     def _handle_mkdir(self, session, data):
+        _require_permission(session, 'mkdir')
         raw_path = data.get('path', '/')
         clean_rel, _ = resolve_user_path(session['root'], raw_path)
         _check_not_hidden(session, clean_rel)
@@ -667,6 +967,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(201, {'ok': True})
 
     def _handle_delete(self, session, data):
+        _require_permission(session, 'delete')
         raw_path = data.get('path', '/')
         clean_rel, dir_full = resolve_user_path(session['root'], raw_path)
         _check_not_hidden(session, clean_rel)
@@ -681,6 +982,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {'ok': True})
 
     def _handle_rename(self, session, data):
+        _require_permission(session, 'rename')
         clean_dir, _ = resolve_user_path(session['root'], data.get('path', '/'))
         _check_not_hidden(session, clean_dir)
         old_name = validate_entry_name(data.get('name'))
@@ -698,6 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {'ok': True})
 
     def _handle_share(self, session, data):
+        _require_permission(session, 'share')
         clean_dir, _ = resolve_user_path(session['root'], data.get('path', '/'))
         _check_not_hidden(session, clean_dir)
         entry_name = validate_entry_name(data.get('name'))
@@ -777,7 +1080,249 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem(400, '不能直接下载文件夹。')
         self._send_redirect(_validate_download_url(info.get('raw_url')))
 
+    def _handle_admin_overview(self, session):
+        now_mono = CLOCK()
+        now_wall = WALL_CLOCK()
+        with STATE_LOCK:
+            users = _load_users_locked()
+            total_users = len(users)
+            enabled_users = sum(1 for u in users.values() if u.get('enabled', True))
+            admin_users = sum(1 for u in users.values() if u.get('role') == 'admin')
+            active_sessions = sum(1 for s in SESSIONS.values() if s['expires'] >= now_mono)
+            active_shares = len(_load_active_shares_locked(now_wall))
+
+        ping_ok, storages = _check_openlist_health(session)
+        uptime_seconds = max(0, int(now_mono - SERVER_START_TIME))
+        self._send(
+            200,
+            {
+                'users': {
+                    'total': total_users,
+                    'enabled': enabled_users,
+                    'admins': admin_users,
+                },
+                'sessions': {'active': active_sessions},
+                'shares': {'active': active_shares},
+                'openlist': {
+                    'ok': ping_ok,
+                    'subpath': session['openlist_subpath'] or '/admin',
+                    'storages': storages,
+                },
+                'system': {
+                    'uptimeSeconds': uptime_seconds,
+                    'shareTtlSeconds': SHARE_TTL,
+                    'maxUploadBytes': MAX_UPLOAD_BYTES,
+                },
+            },
+        )
+
+    def _handle_admin_users_list(self):
+        with STATE_LOCK:
+            users = _load_users_locked()
+            result = [_sanitize_user(uname, rec) for uname, rec in users.items()]
+        result.sort(key=lambda item: (item['role'] != 'admin', item['username'].lower()))
+        self._send(200, {'users': result})
+
+    def _handle_admin_users_create(self, data):
+        username = data.get('username')
+        if not isinstance(username, str) or not USERNAME_RE.fullmatch(username):
+            raise Problem(400, '用户名仅限 1–32 位字母、数字、下划线、点或横线。')
+        config = _load_config()
+        redirect_key = str(config.get('openlistRedirectKey') or 'openlist')
+        if username.lower() == redirect_key.lower():
+            raise Problem(400, '该用户名已被系统保留。')
+        password = _validate_password_input(data.get('password'))
+        display_name = _validate_display_name(data.get('displayName'), username)
+        role = data.get('role', 'user')
+        if role not in ('admin', 'user'):
+            raise Problem(400, '角色无效。')
+        enabled = data.get('enabled', True)
+        if not isinstance(enabled, bool):
+            raise Problem(400, '启用状态无效。')
+        root = _normalize_root(data.get('root', '/'), error_status=400)
+        hidden = _validate_hidden_list(data.get('hidden'))
+        permissions = _normalize_permissions(data.get('permissions'), strict=True)
+
+        pw_hash = hash_password(password)
+        now_epoch = int(WALL_CLOCK())
+        record = {
+            'displayName': display_name,
+            'passwordHash': pw_hash,
+            'role': role,
+            'enabled': enabled,
+            'root': root,
+            'hidden': hidden,
+            'permissions': permissions,
+            'createdAt': now_epoch,
+            'updatedAt': now_epoch,
+            'lastLoginAt': None,
+        }
+        with STATE_LOCK:
+            users = _load_users_locked()
+            if username in users:
+                raise Problem(409, '用户名已存在。')
+            users[username] = record
+            _save_json_atomic(USERS_FILE, users, '保存用户数据失败。')
+            sanitized = _sanitize_user(username, record)
+        self._send(201, {'user': sanitized})
+
+    def _handle_admin_users_update(self, session, data):
+        username = data.get('username')
+        if not isinstance(username, str) or not username:
+            raise Problem(400, '用户名无效。')
+
+        new_role = None
+        if 'role' in data:
+            if data['role'] not in ('admin', 'user'):
+                raise Problem(400, '角色无效。')
+            new_role = data['role']
+        new_enabled = None
+        if 'enabled' in data:
+            if not isinstance(data['enabled'], bool):
+                raise Problem(400, '启用状态无效。')
+            new_enabled = data['enabled']
+        new_root = None
+        if 'root' in data:
+            new_root = _normalize_root(data['root'], error_status=400)
+        new_hidden = None
+        if 'hidden' in data:
+            new_hidden = _validate_hidden_list(data['hidden'])
+
+        with STATE_LOCK:
+            users = _load_users_locked()
+            existing = users.get(username)
+            if not isinstance(existing, dict):
+                raise Problem(404, '用户不存在。')
+            updated = dict(existing)
+            if 'displayName' in data:
+                updated['displayName'] = _validate_display_name(data['displayName'], username)
+            if new_role is not None:
+                updated['role'] = new_role
+            if new_enabled is not None:
+                updated['enabled'] = new_enabled
+            if new_root is not None:
+                updated['root'] = new_root
+            if new_hidden is not None:
+                updated['hidden'] = new_hidden
+            if 'permissions' in data:
+                updated['permissions'] = _normalize_permissions(
+                    data['permissions'],
+                    base=existing.get('permissions'),
+                    strict=True,
+                )
+
+            if username == session['username'] and (
+                not updated.get('enabled', True) or updated.get('role') != 'admin'
+            ):
+                raise Problem(400, '不能停用或降级当前登录的管理员账号。')
+
+            enabled_admins = sum(
+                1
+                for key, rec in users.items()
+                if (updated if key == username else rec).get('role') == 'admin'
+                and (updated if key == username else rec).get('enabled', True)
+            )
+            if enabled_admins < 1:
+                raise Problem(400, '系统至少需要保留一个启用的管理员账号。')
+
+            updated['updatedAt'] = int(WALL_CLOCK())
+            users[username] = updated
+            _save_json_atomic(USERS_FILE, users, '更新用户数据失败。')
+            if not updated.get('enabled', True):
+                stale_tokens = [
+                    tok for tok, sess in SESSIONS.items() if sess['username'] == username
+                ]
+                for tok in stale_tokens:
+                    SESSIONS.pop(tok, None)
+            sanitized = _sanitize_user(username, updated)
+        self._send(200, {'user': sanitized})
+
+    def _handle_admin_users_password(self, session_token, session, data):
+        username = data.get('username')
+        if not isinstance(username, str) or not username:
+            raise Problem(400, '用户名无效。')
+        password = _validate_password_input(data.get('password'))
+        pw_hash = hash_password(password)
+
+        with STATE_LOCK:
+            users = _load_users_locked()
+            if username not in users:
+                raise Problem(404, '用户不存在。')
+            users[username]['passwordHash'] = pw_hash
+            users[username]['updatedAt'] = int(WALL_CLOCK())
+            _save_json_atomic(USERS_FILE, users, '更新密码失败。')
+            to_remove = [
+                tok
+                for tok, sess in SESSIONS.items()
+                if sess['username'] == username
+                and not (username == session['username'] and tok == session_token)
+            ]
+            for tok in to_remove:
+                SESSIONS.pop(tok, None)
+        self._send(200, {'ok': True})
+
+    def _handle_admin_users_delete(self, session, data):
+        username = data.get('username')
+        if not isinstance(username, str) or not username:
+            raise Problem(400, '用户名无效。')
+        if username == session['username']:
+            raise Problem(400, '不能删除当前登录的管理员账号。')
+
+        with STATE_LOCK:
+            users = _load_users_locked()
+            if username not in users:
+                raise Problem(404, '用户不存在。')
+            remaining_admins = sum(
+                1
+                for key, rec in users.items()
+                if key != username
+                and rec.get('role') == 'admin'
+                and rec.get('enabled', True)
+            )
+            if remaining_admins < 1:
+                raise Problem(400, '系统至少需要保留一个启用的管理员账号。')
+            users.pop(username)
+            _save_json_atomic(USERS_FILE, users, '删除用户失败。')
+            stale_tokens = [
+                tok for tok, sess in SESSIONS.items() if sess['username'] == username
+            ]
+            for tok in stale_tokens:
+                SESSIONS.pop(tok, None)
+        self._send(200, {'ok': True})
+
+    def _handle_admin_shares_list(self):
+        with STATE_LOCK:
+            shares = _load_active_shares_locked(WALL_CLOCK())
+        items = [
+            {
+                'id': sid,
+                'url': f'{PUBLIC_ORIGIN}/share/{sid}',
+                'name': str(entry.get('name', '')),
+                'targetPath': str(entry.get('targetPath', '')),
+                'isDir': bool(entry.get('isDir', False)),
+                'createdBy': str(entry.get('createdBy', '')),
+                'createdAt': int(entry.get('createdAt') or 0),
+                'expiresAt': int(entry.get('expiresAt') or 0),
+            }
+            for sid, entry in shares.items()
+        ]
+        items.sort(key=lambda item: item['createdAt'], reverse=True)
+        self._send(200, {'shares': items})
+
+    def _handle_admin_shares_revoke(self, data):
+        share_id = data.get('id')
+        if not isinstance(share_id, str) or not UUID_RE.fullmatch(share_id):
+            raise Problem(400, '分享编号无效。')
+        with STATE_LOCK:
+            shares = _load_active_shares_locked(WALL_CLOCK())
+            if share_id not in shares:
+                raise Problem(404, '分享链接不存在或已过期。')
+            shares.pop(share_id)
+            _save_json_atomic(SHARES_FILE, shares, '撤销分享失败。')
+        self._send(200, {'ok': True})
+
     def _handle_upload(self, session_token, session, query):
+        _require_permission(session, 'upload')
         raw_path = query.get('path', [''])[0]
         clean_rel, full_path = resolve_user_path(session['root'], raw_path)
         if clean_rel == '/':
@@ -892,13 +1437,29 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path == '/drive-api/session':
                     self._send(
                         200,
-                        {'authenticated': True, 'username': session['username']},
+                        {
+                            'authenticated': True,
+                            'username': session['username'],
+                            'displayName': session['displayName'],
+                            'role': session['role'],
+                            'permissions': session['permissions'],
+                        },
                         send_body=send_body,
                     )
                 elif url.path == '/drive-api/list':
                     self._handle_list(session, query)
                 elif url.path == '/drive-api/download':
                     self._handle_download(session, query)
+                elif url.path.startswith('/drive-api/admin/'):
+                    _require_admin(session)
+                    if url.path == '/drive-api/admin/overview':
+                        self._handle_admin_overview(session)
+                    elif url.path == '/drive-api/admin/users':
+                        self._handle_admin_users_list()
+                    elif url.path == '/drive-api/admin/shares':
+                        self._handle_admin_shares_list()
+                    else:
+                        raise Problem(404, '接口不存在。')
                 else:
                     raise Problem(404, '接口不存在。')
                 return
@@ -930,7 +1491,23 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/drive-api/logout':
                 self._handle_logout()
                 return
-            _, session = self._require_session()
+            session_token, session = self._require_session()
+            if route.startswith('/drive-api/admin/'):
+                _require_admin(session)
+                data = self._read_json_body()
+                if route == '/drive-api/admin/users':
+                    self._handle_admin_users_create(data)
+                elif route == '/drive-api/admin/users/update':
+                    self._handle_admin_users_update(session, data)
+                elif route == '/drive-api/admin/users/password':
+                    self._handle_admin_users_password(session_token, session, data)
+                elif route == '/drive-api/admin/users/delete':
+                    self._handle_admin_users_delete(session, data)
+                elif route == '/drive-api/admin/shares/revoke':
+                    self._handle_admin_shares_revoke(data)
+                else:
+                    raise Problem(404, '接口不存在。')
+                return
             data = self._read_json_body()
             if route == '/drive-api/mkdir':
                 self._handle_mkdir(session, data)
